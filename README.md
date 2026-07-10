@@ -210,6 +210,26 @@ Restart the client; the `pnetlab` tools appear once the server connects.
 
 ---
 
+## 👀 Watching the MCP work — join its session
+
+> **Read this if you open the lab in your browser to watch what the MCP is doing.**
+
+PNETLab is **multi-session**: every account that opens a lab gets its **own private running instance** (its own *pod*). The MCP signs in as its **own account** (`mcp-user`), so everything it does at runtime — starting nodes, wiring links, live console activity, VPCS IPs — happens **inside the `mcp-user` session**.
+
+**The consequence:** if you open the *same lab* in your browser as your normal account, PNETLab gives you a **separate, empty pod**. You will **not** see the nodes the MCP started or any of its live activity — you'd be looking at your own independent copy of the topology.
+
+**To see what the MCP is doing, _join_ its session instead of starting your own:**
+
+1. **Make the lab joinable** — in the lab's settings, set **Joinable** to allow it (and add your email to the joinable list if the lab restricts who can join).
+2. **Find the MCP's session** — ask the agent to run `list_running_labs`, or open the **Running Labs** page in the web UI, to see the `mcp-user` session for that lab.
+3. **Join it** — open the lab and choose to **join the existing (`mcp-user`) session** rather than *start a new one*.
+
+Now you share the same running pod: the nodes the MCP starts, the links it wires, and the console output all appear in your browser **in real time**.
+
+> **Why not just share one account?** PNETLab allows only **one active session per account** — if the MCP and your browser used the same login, they'd constantly evict each other. That's exactly why the MCP uses a separate `mcp-user`, and why *joining* is the right way to observe its work.
+
+---
+
 ## Tool reference
 
 31 tools, grouped by concern. Every tool that operates on a lab takes a `lab_path` (leading slash and `.unl` suffix are added for you, so `readme-demo`, `/readme-demo`, and `/readme-demo.unl` all work).

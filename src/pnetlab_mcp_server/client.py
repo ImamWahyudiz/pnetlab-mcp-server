@@ -314,27 +314,42 @@ class PNetLabClient:
         can be pushed later without a link-destroying ``nodes/edit``.
         """
         await self._ensure_lab(lab_path)
+        # PNETLab's add endpoint does not apply template defaults server-side.
+        # Start from its template payload, otherwise QEMU/Docker nodes lose
+        # mandatory options such as `console`, `qemu_options`, and
+        # `docker_options` and may immediately stop after the start request.
+        template = await self.get_template(node.template)
+        allowed_template_fields = {
+            "type", "template", "image", "name", "icon", "ram", "cpu", "cpulimit",
+            "ethernet", "serial", "nvram", "keepalive", "size", "left", "top", "config",
+            "config_script", "iol_options", "console", "console_2nd", "map_port",
+            "map_port_2nd", "username", "password", "uuid", "firstmac", "first_nic",
+            "qemu_arch", "qemu_nic", "qemu_version", "qemu_options", "script_timeout",
+            "eth_name", "eth_format", "shutdown", "docker_options", "eth1_dhcp", "eth1_ip",
+            "eth2_dhcp", "eth2_ip", "eth3_dhcp", "eth3_ip", "default_route", "DNS", "delay",
+        }
         body: dict[str, Any] = {
+            key: value for key, value in template.items() if key in allowed_template_fields
+        }
+        body.update({
             "type": node.node_type,
             "template": node.template,
-            "name": node.name or node.template.upper(),
-            "icon": getattr(node, "icon", "") or "Router.png",
-            "image": node.image,
-            "ram": node.ram,
-            "cpu": node.cpu,
-            "cpulimit": 1,
-            "ethernet": node.ethernet,
-            "serial": node.serial,
+            "name": node.name or body.get("name") or node.template.upper(),
             "config": str(getattr(node, "config", "1") or "1"),
-            "config_script": "embedded",
-            "delay": node.delay,
             "left": str(node.left),
             "top": str(node.top),
-        }
-        if node.node_type == "iol":
-            body["nvram"] = getattr(node, "nvram", 1024)
-        if not node.image:
-            body.pop("image")
+        })
+        override_fields = (
+            "image", "icon", "ram", "cpu", "ethernet", "serial", "nvram", "console", "delay"
+        )
+        for field in override_fields:
+            value = getattr(node, field, None)
+            if value not in (None, ""):
+                body[field] = value
+        # Only IOL and Dynamips configs are injected directly; Docker retains
+        # its template's config_docker.py script.
+        if node.node_type in {"iol", "dynamips"}:
+            body["config_script"] = "embedded"
         result = await self._api_post("/api/labs/session/nodes/add", body)
         # PNETLab echoes the whole topology on add; return only the new node
         # (highest id) as a compact summary instead of the full dump.

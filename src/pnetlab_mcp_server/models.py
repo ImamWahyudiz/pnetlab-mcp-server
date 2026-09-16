@@ -24,18 +24,28 @@ class AddNodeInput(BaseModel):
     template: str = Field(description="Template key (e.g. 'vpcs', 'i86bi_linux_l3', 'c3725')")
     name: str = Field(default="", description="Node display name (auto if empty)")
     node_type: str = Field(default="iol", description="qemu | dynamips | iol | docker | vpcs")
-    ram: int = Field(default=1024, description="RAM in MB")
-    cpu: int = Field(default=1, description="vCPU count")
-    ethernet: int = Field(
-        default=1,
+    ram: int | None = Field(default=None, description="RAM in MB (template default when omitted)")
+    cpu: int | None = Field(default=None, description="vCPU count (template default when omitted)")
+    ethernet: int | None = Field(
+        default=None,
         description="Ethernet interface groups. For IOL, 1 group = ports e0/0..e0/3.",
     )
-    serial: int = Field(default=0, description="Serial interface count")
-    image: str = Field(default="", description="Specific image filename (template default if empty)")
-    icon: str = Field(default="Router.png", description="Canvas icon (e.g. Router.png, Switch.png, Desktop.png)")
-    nvram: int = Field(default=1024, description="NVRAM in KB (IOL/dynamips)")
-    console: str = Field(default="telnet", description="Console type")
+    serial: int | None = Field(
+        default=None, description="Serial interface count (template default when omitted)"
+    )
+    image: str = Field(
+        default="", description="Specific image filename (template default if empty)"
+    )
+    icon: str = Field(default="", description="Canvas icon (template default when omitted)")
+    nvram: int | None = Field(
+        default=None, description="NVRAM in KB (template default when omitted)"
+    )
+    console: str = Field(default="", description="Console type (template default when omitted)")
     left: int = Field(default=100, description="Canvas X position")
     top: int = Field(default=200, description="Canvas Y position")
-    config: str = Field(default="1", description="Startup-config: '1'=enabled (loads on boot), '0'=none")
-    delay: int = Field(default=0, description="Boot delay in seconds")
+    config: str = Field(
+        default="1", description="Startup-config: '1'=enabled (loads on boot), '0'=none"
+    )
+    delay: int | None = Field(
+        default=None, description="Boot delay in seconds (template default when omitted)"
+    )

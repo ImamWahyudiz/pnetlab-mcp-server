@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Praktikum 2 full Nmap assessment from Auditor PC
+After=praktikum-network.service
+ConditionPathExists=!/var/lib/praktikum-full-nmap.complete
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/run-full-nmap
+
+[Install]
+WantedBy=multi-user.target

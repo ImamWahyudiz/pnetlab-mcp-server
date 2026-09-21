@@ -1,0 +1,11 @@
+[Unit]
+Description=iPerf3 server for Praktikum 2 Network Assessment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/iperf3 -s
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

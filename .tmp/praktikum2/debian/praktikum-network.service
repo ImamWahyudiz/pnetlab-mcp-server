@@ -1,0 +1,13 @@
+[Unit]
+Description=Praktikum 2 static network configuration
+After=network-pre.target
+Before=network-online.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/praktikum-network
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

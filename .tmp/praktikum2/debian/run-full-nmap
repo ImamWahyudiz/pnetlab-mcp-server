@@ -1,7 +1,0 @@
-#!/bin/sh
-set -eu
-out=/home/user/audit_server.txt
-sleep 120
-nmap -sS -sV -O -p- 192.168.10.20 -oN "$out"
-chown user:user "$out"
-touch /var/lib/praktikum-full-nmap.complete

@@ -14,15 +14,20 @@ Environment variables:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.types import CallToolResult, ImageContent, TextContent
 
+from .bootstrap import ConsoleAction
 from .client import PNetLabClient, PNetLabClientError, iol_interface_index
-from .models import AddNodeInput
+from .models import AddNodeInput, CommandResult, ProbeResult
+from .profiles import load_environment
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +47,26 @@ _client: PNetLabClient | None = None
 def _get_client() -> PNetLabClient:
     global _client
     if _client is None:
+        load_environment()
+        profiles_file = os.environ.get("PNETLAB_EXECUTION_PROFILES")
+        profiles = {}
+        if profiles_file:
+            with open(profiles_file, encoding="utf-8") as handle:
+                profiles = json.load(handle)
         _client = PNetLabClient(
             base_url=os.environ.get("PNETLAB_HOST", "https://pnetlab.example"),
             username=os.environ.get("PNETLAB_USERNAME", "admin"),
             password=os.environ.get("PNETLAB_PASSWORD", "pnet"),
             verify_ssl=os.environ.get("PNETLAB_VERIFY_SSL", "true").lower() != "false",
             html_console=int(os.environ.get("PNETLAB_HTML_CONSOLE", "1")),
+            execution_profiles=profiles,
+            execution_log_dir=os.environ.get("PNETLAB_EXECUTION_LOG_DIR", "artifacts/executions"),
+            management_config={
+                "network_type": os.environ.get("PNETLAB_MANAGEMENT_NETWORK_TYPE", ""),
+                "cidr": os.environ.get("PNETLAB_MANAGEMENT_CIDR", ""),
+                "network_name": os.environ.get("PNETLAB_MANAGEMENT_NETWORK_NAME", "MCP-MANAGEMENT"),
+                "known_hosts_dir": os.environ.get("PNETLAB_KNOWN_HOSTS_DIR", "artifacts/ssh-hosts"),
+            },
         )
     return _client
 
@@ -64,12 +83,13 @@ def _fmt(data: Any) -> str:
 @mcp.tool(
     name="list_labs",
     description=(
-        "List labs and subfolders in a workspace folder (default '/'). Returns "
+        "List labs and subfolders (default: authenticated user's current workspace folder). "
+        "Returns "
         "each lab's name, full path (use with open_lab/get_lab), and last-modified "
         "time. Pass a folder path to list a subfolder."
     ),
 )
-async def list_labs(folder: str = "/") -> str:
+async def list_labs(folder: str = "") -> str:
     client = _get_client()
     try:
         return _fmt(await client.list_labs(folder)) or "No labs found."
@@ -104,11 +124,7 @@ async def list_running_labs() -> str:
 async def get_lab(lab_path: str) -> str:
     client = _get_client()
     try:
-        result = {
-            "lab": await client.get_lab(lab_path),
-            "nodes": await client.list_nodes(lab_path),
-            "networks": await client.list_networks(lab_path),
-        }
+        result = await client.get_topology(lab_path)
         return _fmt(result)
     except PNetLabClientError as exc:
         return f"Error getting lab: {exc}"
@@ -188,7 +204,142 @@ async def list_images() -> str:
         return f"Error listing images: {exc}"
 
 
+@mcp.tool(description=(
+    "List exact default image identifiers and image choices from PNETLab templates. "
+    "Does not claim a measured OS version or checksum."
+))
+async def list_image_details(template: str = "") -> list[dict[str, Any]]:
+    return await _get_client().list_image_details(template)
+
+
+@mcp.tool(description="Snapshot topology, image identifiers and measured runtime version evidence. Unknown versions remain unknown.")
+async def environment_snapshot(lab_path: str, version_timeout: float = 30) -> dict:
+    return await _get_client().environment_snapshot(lab_path, version_timeout)
+
+
+@mcp.tool(description="Collect raw Cisco route, OSPF, interface, ACL and running-config command evidence. No semantic PASS/FAIL verdict.")
+async def collect_router_evidence(lab_path: str, node_id: int,
+                                  timeout_seconds: float = 45) -> dict:
+    return await _get_client().collect_router_evidence(lab_path, node_id, timeout_seconds)
+
+
+@mcp.tool(description=(
+    "Execute one command and return text evidence, timing and completion status. "
+    "Cisco/VPCS use Telnet console; Linux requires a configured SSH profile. "
+    "completed is not a network PASS. Console stdout/stderr/exit_code are null. "
+    "Never automatically retries a sent command."
+))
+async def execute_command(lab_path: str, node_id: int, command: str,
+                          timeout_seconds: float = 30, transport: str = "auto") -> CommandResult:
+    return await _get_client().execute_command(
+        lab_path, node_id, command, timeout_seconds, transport,
+    )
+
+
+@mcp.tool(description=(
+    "Read Cisco running-config as text via the live console, without exporting or "
+    "overwriting stored startup-config. Check completion_verified and truncated."
+))
+async def get_running_config(lab_path: str, node_id: int,
+                             timeout_seconds: float = 60) -> CommandResult:
+    return await _get_client().get_running_config(lab_path, node_id, timeout_seconds)
+
+
+@mcp.tool(description=(
+    "Run ping or TCP connect from a specified Linux lab node over its configured SSH "
+    "management connection. Target must be an IP address. TCP requires guest python3; "
+    "ping requires guest ping. A probe timeout does not prove ACL correctness."
+))
+async def probe_host(lab_path: str, node_id: int, target: str, kind: str = "ping",
+                     port: int = 22, count: int = 3, timeout_seconds: float = 15,
+                     source_interface: str | None = None,
+                     source_address: str | None = None) -> ProbeResult:
+    return await _get_client().probe_host(
+        lab_path, node_id, target, kind, port, count, timeout_seconds, source_interface, source_address,
+    )
+
+
+@mcp.tool(description="Numerical traceroute from a verified Linux experiment NIC/address, returning complete raw SSH evidence.")
+async def probe_path(lab_path: str, node_id: int, target: str,
+                     timeout_seconds: float = 30, max_hops: int = 30,
+                     source_interface: str | None = None,
+                     source_address: str | None = None) -> dict:
+    return await _get_client().probe_path(lab_path, node_id, target, timeout_seconds,
+                                         max_hops, source_interface, source_address)
+
+
 # --- Node management -------------------------------------------------------
+
+
+@mcp.tool(description="Discover accessible labs or Debian image candidates in a selected lab. Explicitly choose a node when several candidates exist.")
+async def discover_linux_nodes(lab_path: str = "", folder: str = "") -> dict:
+    try:
+        return await _get_client().discover_linux_nodes(lab_path, folder)
+    except PNetLabClientError as exc:
+        return {"status": "permission_denied" if exc.code == 403 else "api_error",
+                "action_required": "Check account access to the selected lab/folder."}
+
+
+@mcp.tool(description="Create a stopped Debian10 with experiment NIC 0 and management NIC 1. Choose tcg where nested KVM is unavailable; SSH readiness requires prepare_linux_node.")
+async def create_linux_node(lab_path: str, name: str = "Debian-Probe",
+                            ram: int = 1024, acceleration: str = "tcg") -> dict:
+    try:
+        return await _get_client().create_linux_node(lab_path, name, ram, acceleration)
+    except PNetLabClientError as exc:
+        return {"status": "permission_denied" if exc.code == 403 else "api_error",
+                "action_required": "PNETLab rejected creation. Inspect inventory before retrying; partial resources may exist."}
+
+
+@mcp.tool(description=(
+    "Prepare Debian SSH using staged, trusted VNC inspection. Begin with inspect; view the returned "
+    "screenshot before choosing an action. After the first verified bootstrap, rediscover scans only "
+    "the configured management CIDR and verifies the pinned SSH host key and boot identity. "
+    "Choose login_username, login_password, open_terminal, configure, sudo_password "
+    "or observe. Never send credentials unless the matching password/login prompt is visible. "
+    "Use report for an already configured guest. Transcribe the console MCP_BOOTSTRAP_REPORT into "
+    "console_report for verify, or use report_failure with console_report.error for a visible setup failure. "
+    "console_report for verify. Only verified SSH output and exit status yield ready. "
+    "Re-run after reboot/wipe; no automatic stop/wipe or existing NIC edits."
+))
+async def prepare_linux_node(lab_path: str, node_id: int, action: ConsoleAction = "inspect",
+                             console_report: dict | None = None,
+                             timeout_seconds: float = 180) -> CallToolResult:
+    result = await _get_client().prepare_linux_node(
+        lab_path, node_id, action, console_report, timeout_seconds)
+    content = [TextContent(type="text", text=result.model_dump_json())]
+    if result.screenshot_path:
+        content.append(ImageContent(type="image", mimeType="image/png",
+                       data=base64.b64encode(Path(result.screenshot_path).read_bytes()).decode()))
+    return CallToolResult(content=content, structuredContent=result.model_dump())
+
+
+@mcp.tool(description=(
+    "Assign an IPv4 CIDR to a Debian node's experiment NIC over verified management SSH. "
+    "Requires prepare_linux_node ready on this boot; never changes the management NIC "
+    "and only changes the default route when gateway is supplied for the experiment subnet."
+))
+async def set_linux_experiment_address(lab_path: str, node_id: int, cidr: str,
+                                       timeout_seconds: float = 45,
+                                       gateway: str | None = None) -> dict:
+    return await _get_client().set_linux_experiment_address(
+        lab_path, node_id, cidr, timeout_seconds, gateway)
+
+
+@mcp.tool(description="Inspect or enable SSH/TCP22 inside a prepared Debian guest and verify the listener covers its experiment address.")
+async def ensure_tcp22_service(lab_path: str, node_id: int, activate: bool = False,
+                               timeout_seconds: float = 45) -> dict:
+    return await _get_client().ensure_tcp22_service(lab_path, node_id, activate,
+                                                    timeout_seconds)
+
+
+@mcp.tool(description=(
+    "Persist the verified Debian management DHCP setup across reboot over pinned SSH. "
+    "Never installs a management default route; returns the verified owner."
+))
+async def persist_linux_management(lab_path: str, node_id: int,
+                                   timeout_seconds: float = 180) -> dict:
+    return await _get_client().persist_linux_management(
+        lab_path, node_id, timeout_seconds)
 
 
 @mcp.tool(
@@ -206,17 +357,17 @@ async def add_node(
     template: str,
     name: str = "",
     node_type: str = "iol",
-    ram: int = 1024,
-    cpu: int = 1,
-    ethernet: int = 1,
-    serial: int = 0,
+    ram: int | None = None,
+    cpu: int | None = None,
+    ethernet: int | None = None,
+    serial: int | None = None,
     image: str = "",
-    icon: str = "Router.png",
-    console: str = "telnet",
+    icon: str = "",
+    console: str = "",
     left: int = 100,
     top: int = 200,
     config: str = "1",
-    delay: int = 0,
+    delay: int | None = None,
 ) -> str:
     client = _get_client()
     node_input = AddNodeInput(
@@ -345,6 +496,27 @@ async def get_node_config(lab_path: str, node_id: int) -> str:
         return f"Error getting config for node {node_id}: {exc}"
 
 
+@mcp.tool(description=(
+    "Explicitly stop, wipe, push startup-config, boot, and poll one selected node. "
+    "Requires a node created with startup-config enabled. Returns acknowledgments, "
+    "readback, running state and CLI readiness evidence as separate stages. "
+    "Only ready when the verified command output contains expected_text."
+))
+async def reset_push_boot_node(
+    lab_path: str, node_id: int, config: str, readiness_command: str,
+    expected_text: str, timeout_seconds: float = 300,
+) -> dict:
+    return await _get_client().reset_push_boot_node(
+        lab_path, node_id, config, readiness_command, expected_text, timeout_seconds
+    )
+
+
+@mcp.tool(description="Preflight SHA-256-pinned config artifacts for every selected router, then reset/push/boot sequentially with per-node stage evidence. Stops at first failure.")
+async def reset_trial(lab_path: str, artifacts: list[dict],
+                      timeout_seconds: float = 300) -> dict:
+    return await _get_client().reset_trial(lab_path, artifacts, timeout_seconds)
+
+
 @mcp.tool(
     name="export_config",
     description=(
@@ -378,8 +550,10 @@ async def export_config(lab_path: str, node_id: int = 0) -> str:
         "and 'configure terminal' as needed, e.g. ['enable','configure terminal',"
         "'interface e0/0.10','ip address 10.1.10.1 255.255.255.0','end','write memory']. "
         "For VPCS: ['ip 10.1.10.10/24 10.1.10.1','save']. This is write-only (no "
-        "output is read back) — verify with export_config/get_node_config. Close any "
-        "open browser console tab for the node first (one connection allowed)."
+        "output is read back) — verify with export_config/get_node_config. Each "
+        "console write is attempted once; ambiguous disconnects are quarantined "
+        "and must be reconciled before another mutation. Close any open browser "
+        "console tab for the node first (one connection allowed)."
     ),
 )
 async def send_console(lab_path: str, node_id: int, commands: list[str]) -> str:
@@ -399,8 +573,9 @@ async def send_console(lab_path: str, node_id: int, commands: list[str]) -> str:
     description=(
         "Read a node's LIVE console as a screenshot (the read side send_console "
         "lacks). Returns a PNG image of the current terminal for you to read. "
-        "Optionally pass 'commands' (list of lines) to type first, then it captures "
-        "the output — do type+read in ONE call to avoid console contention. Node "
+        "Without commands, no keys are sent. Passing 'commands' types them first "
+        "and is a mutating, one-shot operation; ambiguous dispatch is quarantined. "
+        "Use type+read in ONE call to avoid console contention. Node "
         "must be running; close any open browser console tab for it. Great for "
         "verifying 'show' commands, ping results, and boot state."
     ),
@@ -412,6 +587,18 @@ async def read_console(lab_path: str, node_id: int, commands: list[str] | None =
         return Image(data=png, format="png")
     except Exception as exc:
         return f"Error reading console: {exc}"
+
+
+@mcp.tool(description="Create or find a named bridge LAN within the selected lab; returns its verified network ID.")
+async def create_bridge_network(lab_path: str, name: str) -> dict:
+    return await _get_client().create_bridge_network(lab_path, name)
+
+
+@mcp.tool(description="Attach one free interface of a stopped node to an existing bridge LAN; verifies the binding without editing node options.")
+async def attach_interface_to_network(lab_path: str, node_id: int,
+                                      node_interface: str, network_id: int) -> dict:
+    return await _get_client().attach_interface_to_network(
+        lab_path, node_id, iol_interface_index(node_interface), network_id)
 
 
 @mcp.tool(
@@ -615,3 +802,16 @@ async def stop_lab(lab_path: str) -> str:
         return f"Stopped lab '{lab_path}'.\n{_fmt(await client.stop_lab(lab_path))}"
     except PNetLabClientError as exc:
         return f"Error stopping lab: {exc}"
+
+
+@mcp.tool(description=(
+    "Bounded infrastructure preflight for an already enrolled Debian host: optionally start once, "
+    "wait for pinned SSH and node identity, restore explicit experiment CIDR/gateway and optionally "
+    "enable TCP22. No console enrollment, reset, semantic probes or automatic mutation retries. "
+    "Run before trials; returns recorded steps and a deadline-bounded status."
+))
+async def ensure_linux_ready(lab_path: str, node_id: int, cidr: str,
+                             gateway: str | None = None, start_if_stopped: bool = False,
+                             require_tcp22: bool = False, timeout_seconds: float = 600) -> dict:
+    return await _get_client().ensure_linux_ready(lab_path, node_id, cidr, gateway,
+                                                start_if_stopped, require_tcp22, timeout_seconds)

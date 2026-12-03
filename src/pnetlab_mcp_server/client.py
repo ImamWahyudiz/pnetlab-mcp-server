@@ -13,8 +13,9 @@ the bound session lab.
 
 Hard-won PNETLab gotchas encoded here (all discovered against a live 5.3.x box):
 
-* **Login** is ``POST /store/public/auth/login/login`` with a *plaintext*
-  password and an empty ``captcha`` (offline/local login — no cloud captcha).
+* **Login** first establishes the session and CSRF cookie with ``GET /``, then
+  posts to ``/store/public/auth/login/login``. Empty ``captcha`` works only
+  when CAPTCHA is disabled for local login on the PNETLab server.
 * **Opening a lab** is ``POST /api/labs/session/factory/create {"path": ...}``.
 * **IOL interface indices are 0, 16, 32, 48** (portgroup*16), *not* 0/1/2/3.
   ``e0/0``->0, ``e0/1``->16, ``e0/2``->32, ``e0/3``->48.  See
@@ -33,14 +34,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import json
+import os
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 import logging
 import ssl
 import urllib.parse
+from contextlib import asynccontextmanager
+from functools import wraps
 from typing import Any
 
 import httpx
 
 from .guac_screen import GuacScreen, parse_instructions
+from .models import CommandResult
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +70,10 @@ class PNetLabClientError(Exception):
         self.message = message
         self.code = code
         self.detail = detail
+
+
+class UnknownDispatchError(PNetLabClientError):
+    """A mutation may have reached PNetLab; do not retry without reconciliation."""
 
 
 # --- IOL interface helpers -------------------------------------------------
@@ -83,6 +97,27 @@ def iol_interface_index(port: str | int) -> int:
     return int(port)
 
 
+def _serialize_operations(cls):
+    """Protect whole public operations, including legacy tools and nested calls."""
+    def wrap(method):
+        @wraps(method)
+        async def locked(self, *args, **kwargs):
+            async with self.operation():
+                return await method(self, *args, **kwargs)
+        return locked
+
+    for name, method in list(vars(cls).items()):
+        # These own a deadline which must include waiting for the session lock.
+        if (not name.startswith("_") and asyncio.iscoroutinefunction(method)
+                and name not in {"execute_command", "get_running_config", "probe_host",
+                                 "prepare_linux_node", "ensure_linux_ready", "reset_push_boot_node",
+                                 "environment_snapshot", "collect_router_evidence",
+                                 "reset_trial", "probe_path"}):
+            setattr(cls, name, wrap(method))
+    return cls
+
+
+@_serialize_operations
 class PNetLabClient:
     """Session-cookie based async client for a PNETLab server.
 
@@ -99,6 +134,9 @@ class PNetLabClient:
         html_console: int = 1,
         verify_ssl: bool = True,
         timeout: float = 60.0,
+        execution_profiles: dict | None = None,
+        execution_log_dir: str | None = None,
+        management_config: dict | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.username = username
@@ -114,6 +152,28 @@ class PNetLabClient:
         )
         self._authenticated = False
         self._current_lab: str | None = None
+        self.execution_profiles = execution_profiles or {}
+        self.execution_log_dir = execution_log_dir or "artifacts/executions"
+        self.management_config = management_config or {}
+        self.runtime_bindings: dict = {}
+        self.bootstrap_attempts: dict = {}
+        self._runtime_session: str | None = None
+        # ponytail: one lock per API session; separate accounts/clients if throughput matters.
+        self._operation_lock = asyncio.Lock()
+        self._operation_owner: asyncio.Task | None = None
+
+    @asynccontextmanager
+    async def operation(self):
+        task = asyncio.current_task()
+        if self._operation_owner is task:
+            yield
+            return
+        async with self._operation_lock:
+            self._operation_owner = task
+            try:
+                yield
+            finally:
+                self._operation_owner = None
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -158,14 +218,66 @@ class PNetLabClient:
                     return body[key]
         return body
 
-    async def _request(self, method: str, path: str, *, retry: bool = True, **kw: Any) -> Any:
-        """Issue a request, transparently re-authenticating once on session expiry.
+    def _assert_mutation_clear(self) -> None:
+        """A prior uncertain dispatch quarantines further mutations across restart."""
+        folder = Path(self.execution_log_dir) / "dispatch"
+        if not folder.exists():
+            return
+        for intent in folder.glob("*.intent.json"):
+            operation_id = intent.name.split(".", 1)[0]
+            completed = folder / f"{operation_id}.completed.json"
+            unknown = folder / f"{operation_id}.unknown.json"
+            try:
+                valid_completion = (
+                    not unknown.exists() and completed.exists()
+                    and (record := json.loads(completed.read_text(encoding="utf-8")))
+                    and record.get("operation_id") == operation_id
+                    and record.get("state") == "completed"
+                )
+            except (OSError, ValueError):
+                valid_completion = False
+            if not valid_completion:
+                raise UnknownDispatchError(
+                    f"Unresolved mutation {operation_id}; reconcile before any new mutation"
+                )
 
-        PNETLab returns ``90001`` (as 401/412/404) when the session cookie has
-        expired or been rotated (single-session-per-account).  We re-login and,
-        if a lab was bound, re-open it, then retry the original call once.
-        """
+    def _dispatch_event(self, operation_id: str, state: str, details: dict) -> None:
+        """Durable metadata only; never persist request bodies or credentials."""
+        folder = Path(self.execution_log_dir) / "dispatch"
+        folder.mkdir(parents=True, exist_ok=True)
+        event = {"operation_id": operation_id, "state": state,
+                 "at_utc": datetime.now(timezone.utc).isoformat(), **details}
+        path = folder / f"{operation_id}.{state}.json"
+        with path.open("xb") as stream:
+            stream.write((json.dumps(event, sort_keys=True) + "\n").encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    async def _request(self, method: str, path: str, *, retry: bool = True, **kw: Any) -> Any:
+        """Read requests may re-authenticate; mutations are single-dispatch only."""
         await self._ensure_auth()
+        if method.upper() != "GET":
+            self._assert_mutation_clear()
+            operation_id = uuid.uuid4().hex
+            body_bytes = json.dumps(kw, sort_keys=True, default=str).encode()
+            body_hash = hashlib.sha256(body_bytes).hexdigest()
+            # A failed intent write is proven pre-dispatch. Any later failure is
+            # unknown remote state and must not trigger an automatic replay.
+            self._dispatch_event(operation_id, "intent", {
+                "method": method.upper(), "path": path, "lab_path": self._current_lab,
+                "request_sha256": body_hash})
+            try:
+                result = self._parse(await self._client.request(method, path, **kw))
+                self._dispatch_event(operation_id, "completed", {"response_status": "accepted"})
+                return result
+            except asyncio.CancelledError:
+                self._dispatch_event(operation_id, "unknown", {"reason": "client_cancelled"})
+                raise
+            except Exception as exc:
+                self._dispatch_event(operation_id, "unknown", {"reason": type(exc).__name__})
+                raise UnknownDispatchError(
+                    f"Mutation outcome unknown; reconcile operation {operation_id} before retry"
+                ) from exc
         resp = await self._client.request(method, path, **kw)
         try:
             return self._parse(resp)
@@ -174,14 +286,15 @@ class PNetLabClient:
             if not (expired and retry):
                 raise
             logger.info("Session expired; re-authenticating and retrying %s %s", method, path)
+            lab = self._current_lab
             self._authenticated = False
             await self.login()
-            if self._current_lab:
-                lab = self._current_lab
-                self._current_lab = None
-                await self._client.post(
+            if lab:
+                self._assert_mutation_clear()
+                rebound = await self._client.post(
                     "/api/labs/session/factory/create", json={"path": lab}
                 )
+                self._parse(rebound)
                 self._current_lab = lab
             resp = await self._client.request(method, path, **kw)
             return self._parse(resp)
@@ -197,16 +310,24 @@ class PNetLabClient:
     async def login(self) -> None:
         """Authenticate via PNETLab's offline (local) login.
 
-        Uses ``POST /store/public/auth/login/login`` with a plaintext password
-        and empty captcha — the offline path skips the pnetlab.com cloud
-        captcha.  On success the session cookie is stored on the httpx client.
+        Initial GET establishes Laravel's session and CSRF cookie before POST.
+        On success the session cookie is stored on the httpx client.
         """
+        # Always logout first to prevent "user already logged in" session locks
+        try:
+            await self._client.get("/store/public/auth/login/logout")
+        except Exception:
+            pass
+        await self._client.get("/")
+        xsrf = self._client.cookies.get("XSRF-TOKEN")
+        if xsrf:
+            self._client.headers["X-XSRF-TOKEN"] = urllib.parse.unquote(xsrf)
         resp = await self._client.post(
             "/store/public/auth/login/login",
             json={
                 "username": self.username,
                 "password": self.password,
-                "html": str(self.html_console),
+                "html": "1" if self.html_console else "0",
                 "captcha": "",
             },
         )
@@ -214,7 +335,10 @@ class PNetLabClient:
         try:
             body = resp.json()
             ok = bool(body.get("result", False)) or body.get("status") == "success"
-            msg = body.get("message") or (body.get("data") or {}).get("data") if isinstance(body, dict) else ""
+            msg = body.get("message") or body.get("data") if isinstance(body, dict) else ""
+            if not ok:
+                logger.warning("Login response not ok: %r (status %r)", body, resp.status_code)
+                print(f"DEBUG LOGIN BODY: {body}")
         except Exception:
             # Some builds 302-redirect on success instead of returning JSON.
             ok = resp.status_code in (200, 302)
@@ -273,16 +397,96 @@ class PNetLabClient:
             shape[key] = val.get("value") if isinstance(val, dict) and "value" in val else val
         return shape
 
+    async def list_image_details(self, template: str = "") -> list[dict[str, Any]]:
+        """Preserve the API's image choices; filenames are not measured OS versions."""
+        templates = {template: template} if template else await self.list_node_templates()
+        result = []
+        for key in templates:
+            allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            if not key or any(ch not in allowed for ch in key):
+                raise ValueError("Invalid template key")
+            data = await self._api_get(f"/api/list/templates/{key}")
+            options = data.get("options", {})
+            image = options.get("image", {})
+            result.append({
+                "template": key,
+                "default_image": image.get("value") if isinstance(image, dict) else image,
+                "image_options": image.get("options") if isinstance(image, dict) else None,
+                "image_schema": image,
+                "runtime_version": None,
+                "checksum": None,
+            })
+        return result
+
     # --- topology reads ----------------------------------------------------
 
     async def _topology(self, lab_path: str) -> dict[str, Any]:
         await self._ensure_lab(lab_path)
         data = await self._api_get("/api/labs/session/topology")
+        if isinstance(data, dict):
+            for collection in ("nodes", "networks"):
+                if data.get(collection) == []:
+                    data[collection] = {}
         return data if isinstance(data, dict) else {}
 
     async def get_lab(self, lab_path: str) -> dict[str, Any]:
         topo = await self._topology(lab_path)
         return topo.get("labinfo", {"path": self._normalize_lab_path(lab_path)})
+
+    async def get_topology(self, lab_path: str) -> dict[str, Any]:
+        """One atomic snapshot so metadata, nodes, and networks cannot cross labs."""
+        topo = await self._topology(lab_path)
+        nodes = topo.get("nodes", {})
+        for node in nodes.values() if isinstance(nodes, dict) else []:
+            node["interfaces"] = {
+                idx: eth.get("name", f"if{idx}")
+                for idx, eth in node.get("ethernets", {}).items()
+            }
+        return {"lab": topo.get("labinfo", {}), "nodes": nodes,
+                "networks": topo.get("networks", {})}
+
+    async def execute_command(
+        self, lab_path: str, node_id: int, command: str,
+        timeout_seconds: float = 30, transport: str = "auto",
+    ) -> CommandResult:
+        from .execution import execute
+        return await execute(self, lab_path, node_id, command, timeout_seconds, transport)
+
+    async def get_running_config(self, lab_path: str, node_id: int,
+                                 timeout_seconds: float = 60) -> CommandResult:
+        from .execution import execute
+        return await execute(self, lab_path, node_id, "show running-config", timeout_seconds,
+                             required_profile="cisco")
+
+    async def environment_snapshot(self, lab_path: str, version_timeout: float = 30) -> dict:
+        from .research import environment_snapshot
+        return await environment_snapshot(self, lab_path, version_timeout)
+
+    async def collect_router_evidence(self, lab_path: str, node_id: int,
+                                      timeout_seconds: float = 45) -> dict:
+        from .research import collect_router_evidence
+        return await collect_router_evidence(self, lab_path, node_id, timeout_seconds)
+
+    async def reset_trial(self, lab_path: str, artifacts: list[dict],
+                          timeout_seconds: float = 300) -> dict:
+        from .research import reset_trial
+        return await reset_trial(self, lab_path, artifacts, timeout_seconds)
+
+    async def probe_path(self, lab_path: str, node_id: int, target: str,
+                         timeout_seconds: float = 30, max_hops: int = 30,
+                         source_interface: str | None = None,
+                         source_address: str | None = None) -> dict:
+        from .probes import probe_path
+        return await probe_path(self, lab_path, node_id, target, timeout_seconds, max_hops,
+                                source_interface, source_address)
+
+    async def probe_host(self, lab_path: str, node_id: int, target: str,
+                         kind: str = "ping", port: int = 22, count: int = 3,
+                         timeout_seconds: float = 15, source_interface: str | None = None,
+                         source_address: str | None = None):
+        from .probes import probe
+        return await probe(self, lab_path, node_id, target, kind, port, count, timeout_seconds,
+                           source_interface, source_address)
 
     async def list_nodes(self, lab_path: str) -> dict[str, Any]:
         topo = await self._topology(lab_path)
@@ -314,27 +518,43 @@ class PNetLabClient:
         can be pushed later without a link-destroying ``nodes/edit``.
         """
         await self._ensure_lab(lab_path)
+        # PNETLab's add endpoint does not apply template defaults server-side.
+        # Start from its template payload, otherwise QEMU/Docker nodes lose
+        # mandatory options such as `console`, `qemu_options`, and
+        # `docker_options` and may immediately stop after the start request.
+        template = await self.get_template(node.template)
+        allowed_template_fields = {
+            "type", "template", "image", "name", "icon", "ram", "cpu", "cpulimit",
+            "ethernet", "serial", "nvram", "keepalive", "size", "left", "top", "config",
+            "config_script", "iol_options", "console", "console_2nd", "map_port",
+            "map_port_2nd", "username", "password", "uuid", "firstmac", "first_nic",
+            "qemu_arch", "qemu_nic", "qemu_version", "qemu_options", "script_timeout",
+            "eth_name", "eth_format", "shutdown", "docker_options", "eth1_dhcp", "eth1_ip",
+            "eth2_dhcp", "eth2_ip", "eth3_dhcp", "eth3_ip", "default_route", "DNS", "delay",
+        }
         body: dict[str, Any] = {
+            key: value for key, value in template.items() if key in allowed_template_fields
+        }
+        body.update({
             "type": node.node_type,
             "template": node.template,
-            "name": node.name or node.template.upper(),
-            "icon": getattr(node, "icon", "") or "Router.png",
-            "image": node.image,
-            "ram": node.ram,
-            "cpu": node.cpu,
-            "cpulimit": 1,
-            "ethernet": node.ethernet,
-            "serial": node.serial,
+            "name": node.name or body.get("name") or node.template.upper(),
             "config": str(getattr(node, "config", "1") or "1"),
-            "config_script": "embedded",
-            "delay": node.delay,
             "left": str(node.left),
             "top": str(node.top),
-        }
-        if node.node_type == "iol":
-            body["nvram"] = getattr(node, "nvram", 1024)
-        if not node.image:
-            body.pop("image")
+        })
+        override_fields = (
+            "image", "icon", "ram", "cpu", "ethernet", "serial", "nvram", "console",
+            "delay", "qemu_options"
+        )
+        for field in override_fields:
+            value = getattr(node, field, None)
+            if value not in (None, ""):
+                body[field] = value
+        # Only IOL and Dynamips configs are injected directly; Docker retains
+        # its template's config_docker.py script.
+        if node.node_type in {"iol", "dynamips"}:
+            body["config_script"] = "embedded"
         result = await self._api_post("/api/labs/session/nodes/add", body)
         # PNETLab echoes the whole topology on add; return only the new node
         # (highest id) as a compact summary instead of the full dump.
@@ -356,16 +576,19 @@ class PNetLabClient:
 
     async def start_node(self, lab_path: str, node_id: int) -> Any:
         await self._ensure_lab(lab_path)
+        self.invalidate_runtime(lab_path, node_id)
         return await self._api_post("/api/labs/session/nodes/start", {"id": node_id})
 
     async def stop_node(self, lab_path: str, node_id: int) -> Any:
         await self._ensure_lab(lab_path)
+        self.invalidate_runtime(lab_path, node_id)
         return await self._api_post("/api/labs/session/nodes/stop", {"id": node_id})
 
     async def start_all_nodes(self, lab_path: str) -> Any:
         nodes = await self.list_nodes(lab_path)
         ids = [int(n["id"]) for n in nodes.values()] if isinstance(nodes, dict) else []
         for nid in ids:
+            self.invalidate_runtime(lab_path, nid)
             await self._api_post("/api/labs/session/nodes/start", {"id": nid})
         return {"started": ids}
 
@@ -373,20 +596,185 @@ class PNetLabClient:
         nodes = await self.list_nodes(lab_path)
         ids = [int(n["id"]) for n in nodes.values()] if isinstance(nodes, dict) else []
         for nid in ids:
+            self.invalidate_runtime(lab_path, nid)
             await self._api_post("/api/labs/session/nodes/stop", {"id": nid})
         return {"stopped": ids}
 
     async def delete_node(self, lab_path: str, node_id: int) -> Any:
         await self._ensure_lab(lab_path)
+        self.invalidate_runtime(lab_path, node_id)
         return await self._api_post("/api/labs/session/nodes/delete", {"id": node_id})
 
     async def wipe_node(self, lab_path: str, node_id: int) -> Any:
         """Wipe a node — clear its NVRAM/runtime so it reboots from the stored
         startup-config (PNETLab 'Wipe'). Returns 'Node cleared (80053)'."""
         await self._ensure_lab(lab_path)
+        self.invalidate_runtime(lab_path, node_id)
         return await self._api_post("/api/labs/session/nodes/wipe", {"id": node_id})
 
+    def invalidate_runtime(self, lab_path: str, node_id: int) -> None:
+        path = self._normalize_lab_path(lab_path)
+        for key in list(self.runtime_bindings):
+            if key[2:4] == (path, node_id):
+                self.runtime_bindings.pop(key, None)
+        self.bootstrap_attempts.pop((path, node_id), None)
+
+    async def discover_linux_nodes(self, lab_path: str = "", folder: str = "") -> dict:
+        """Discover permitted labs first; never choose arbitrarily among guests."""
+        if not lab_path:
+            return {"status": "select_lab", **await self.list_labs(folder)}
+        nodes = await self.list_nodes(lab_path)
+        candidates = [{"node_id": int(nid), "name": node.get("name"),
+                       "image": node.get("image"), "status": node.get("status"),
+                       "console": node.get("console"), "session": node.get("session")}
+                      for nid, node in nodes.items() if node.get("image") == "linux-debian-10"]
+        return {"lab_path": self._normalize_lab_path(lab_path), "candidates": candidates,
+                "status": "select_node" if len(candidates) > 1 else
+                          "found" if candidates else "not_found"}
+
+    async def prepare_linux_node(self, lab_path: str, node_id: int, action: str = "inspect",
+                                 console_report: dict | None = None, timeout_seconds: float = 180):
+        from .bootstrap import prepare
+        return await prepare(self, lab_path, node_id, action, console_report, timeout_seconds)
+
+    async def ensure_linux_ready(self, lab_path: str, node_id: int, cidr: str,
+                                 gateway: str | None = None, start_if_stopped: bool = False,
+                                 require_tcp22: bool = False, timeout_seconds: float = 600):
+        from .readiness import ensure_linux_ready
+        return await ensure_linux_ready(self, lab_path, node_id, cidr, gateway,
+                                        start_if_stopped, require_tcp22, timeout_seconds)
+
+    async def set_linux_experiment_address(self, lab_path: str, node_id: int, cidr: str,
+                                           timeout_seconds: float = 45,
+                                           gateway: str | None = None) -> dict:
+        from .bootstrap import set_experiment_address
+        return await set_experiment_address(self, lab_path, node_id, cidr, timeout_seconds,
+                                            gateway)
+
+    async def ensure_tcp22_service(self, lab_path: str, node_id: int,
+                                   activate: bool = False,
+                                   timeout_seconds: float = 45) -> dict:
+        from .bootstrap import ensure_tcp22_service
+        return await ensure_tcp22_service(self, lab_path, node_id, activate, timeout_seconds)
+
+    async def persist_linux_management(self, lab_path: str, node_id: int,
+                                       timeout_seconds: float = 180) -> dict:
+        from .bootstrap import persist_management_network
+        return await persist_management_network(self, lab_path, node_id, timeout_seconds)
+
+    async def reset_push_boot_node(self, lab_path: str, node_id: int, config: str,
+                                   readiness_command: str, expected_text: str,
+                                   timeout_seconds: float = 300) -> dict:
+        from .orchestration import reset_push_boot
+        return await reset_push_boot(self, lab_path, node_id, config,
+                                     readiness_command, expected_text, timeout_seconds)
+
+    async def create_linux_node(self, lab_path: str, name: str = "Debian-Probe",
+                                ram: int = 1024, acceleration: str = "tcg") -> dict:
+        """Create a stopped two-NIC guest; never edit an existing node's options."""
+        from .models import AddNodeInput
+        if acceleration not in {"tcg", "kvm"} or not 512 <= ram <= 16384:
+            raise ValueError("Use acceleration tcg/kvm and RAM 512..16384 MB")
+        kind = self.management_config.get("network_type")
+        if not kind:
+            return {"status": "requires_action", "action_required":
+                    "Configure PNETLAB_MANAGEMENT_NETWORK_TYPE with a reachable DHCP cloud first."}
+        await self._ensure_lab(lab_path)
+        available = await self._api_get("/api/list/networks")
+        if not isinstance(available, dict) or kind not in available:
+            return {"status": "requires_action", "action_required":
+                    "Configured management network type is not available to this account."}
+        network_name = self.management_config.get("network_name", "MCP-MANAGEMENT")
+        networks = await self.list_networks(lab_path)
+        matches = [nid for nid, n in networks.items() if n.get("name") == network_name]
+        if len(matches) > 1 or (matches and networks[matches[0]].get("type") != kind):
+            return {"status": "requires_action", "action_required":
+                    "Management network name is ambiguous or has a different type."}
+        if not matches:
+            await self._api_post("/api/labs/session/networks/add",
+                                 {"name": network_name, "type": kind})
+            networks = await self.list_networks(lab_path)
+            matches = [nid for nid, n in networks.items()
+                       if n.get("name") == network_name and n.get("type") == kind]
+        if len(matches) != 1:
+            return {"status": "requires_action", "action_required":
+                    "Management network creation could not be verified; inspect topology."}
+        before = set(await self.list_nodes(lab_path))
+        await self.add_node(lab_path, AddNodeInput(
+            lab_path=lab_path, template="linux", node_type="qemu", name=name,
+            image="linux-debian-10", ethernet=2, console="vnc", config="0",
+            ram=ram, qemu_options=(f"-machine type=pc,accel={acceleration} -vga virtio "
+                                   "-usbdevice tablet -boot order=cd")))
+        nodes = await self.list_nodes(lab_path)
+        added = set(nodes) - before
+        if len(added) != 1:
+            return {"status": "requires_action", "action_required":
+                    "Cannot uniquely identify the created node; inspect inventory before retrying."}
+        node_id = int(added.pop())
+        try:
+            await self._api_post("/api/labs/session/interfaces/edit",
+                                 {"node_id": node_id, "data": {"1": int(matches[0])}})
+            node = await self.get_node(lab_path, node_id)
+            from .bootstrap import management_problem
+            problem = management_problem(self, node, await self.list_networks(lab_path))
+            return {"status": "requires_action" if problem else "created", "node_id": node_id,
+                    "lab_path": self._normalize_lab_path(lab_path),
+                    "action_required": problem or
+                    "Wire experiment NIC 0, start the node, then call prepare_linux_node. SSH is not yet verified."}
+        except PNetLabClientError as exc:
+            return {"status": "permission_denied" if exc.code == 403 else "api_error",
+                    "node_id": node_id, "action_required":
+                    "Node exists but management wiring failed; inspect topology before retrying."}
+
     # --- connectivity ------------------------------------------------------
+
+    async def create_bridge_network(self, lab_path: str, name: str) -> dict:
+        """Create one named LAN bridge, or return its existing unique identity."""
+        if not name or not name.strip():
+            raise ValueError("Bridge name is required")
+        await self._ensure_lab(lab_path)
+        networks = await self.list_networks(lab_path)
+        matches = [(int(nid), net) for nid, net in networks.items()
+                   if net.get("name") == name]
+        if len(matches) > 1 or (matches and matches[0][1].get("type") != "bridge"):
+            raise PNetLabClientError("Bridge name is ambiguous or has a different type", code=409)
+        if not matches:
+            await self._api_post("/api/labs/session/networks/add",
+                                 {"name": name, "type": "bridge"})
+            networks = await self.list_networks(lab_path)
+            matches = [(int(nid), net) for nid, net in networks.items()
+                       if net.get("name") == name and net.get("type") == "bridge"]
+        if len(matches) != 1:
+            raise PNetLabClientError("Bridge creation could not be verified", code=500)
+        return {"lab_path": self._normalize_lab_path(lab_path), "network_id": matches[0][0],
+                "name": name, "type": "bridge"}
+
+    async def attach_interface_to_network(self, lab_path: str, node_id: int,
+                                          interface: int, network_id: int) -> dict:
+        """Attach one free interface on a stopped node and verify the binding."""
+        await self._ensure_lab(lab_path)
+        networks = await self.list_networks(lab_path)
+        network = networks.get(str(network_id)) or networks.get(network_id)
+        if not network or network.get("type") != "bridge":
+            raise PNetLabClientError("Selected network is not a bridge in this lab", code=404)
+        node = await self.get_node(lab_path, node_id)
+        if int(node.get("status") or 0) != 0:
+            raise PNetLabClientError("Stop the node before wiring its interface", code=409)
+        eth = (node.get("ethernets") or {}).get(str(interface))
+        if eth is None:
+            raise PNetLabClientError("Interface does not exist on node", code=404)
+        old_id = int(eth.get("network_id") or 0)
+        if old_id and old_id != network_id:
+            raise PNetLabClientError("Interface already belongs to another network", code=409)
+        if old_id != network_id:
+            await self._api_post("/api/labs/session/interfaces/edit",
+                                 {"node_id": node_id, "data": {str(interface): network_id}})
+        verified = await self.get_node(lab_path, node_id)
+        attached = (verified.get("ethernets") or {}).get(str(interface)) or {}
+        if int(attached.get("network_id") or 0) != network_id:
+            raise PNetLabClientError("Interface attachment could not be verified", code=500)
+        return {"lab_path": self._normalize_lab_path(lab_path), "node_id": node_id,
+                "interface": interface, "network_id": network_id, "verified": True}
 
     async def connect_p2p(
         self,
@@ -541,8 +929,7 @@ class PNetLabClient:
     ) -> None:
         """Single console attempt: open the tunnel, echo sync, type the lines.
 
-        Raises the underlying ``websockets`` ConnectionClosed if the node console
-        is contested (guacd closes with 1000/797) — the caller retries.
+        A connection loss may follow partial keystroke delivery; never replay.
         """
         ws = await self._open_console_ws(node_id)
 
@@ -576,6 +963,54 @@ class PNetLabClient:
             except Exception:
                 pass
 
+    async def _run_console_mutation(self, node_id: int, commands: list[str], action):
+        """Journal one console write attempt; never replay uncertain keystrokes."""
+        self._assert_mutation_clear()
+        operation_id = uuid.uuid4().hex
+        # Console input may include passwords; even an unsalted digest of a
+        # low-entropy secret would invite offline guessing. Journal metadata only.
+        self._dispatch_event(operation_id, "intent", {
+            "method": "CONSOLE", "path": f"node/{node_id}",
+            "lab_path": self._current_lab, "input_count": len(commands),
+        })
+        try:
+            result = await action()
+            self._dispatch_event(operation_id, "completed", {
+                "response_status": "locally_sent_unverified",
+            })
+            return result
+        except asyncio.CancelledError:
+            self._dispatch_event(operation_id, "unknown", {"reason": "client_cancelled"})
+            raise
+        except Exception as exc:
+            self._dispatch_event(operation_id, "unknown", {"reason": type(exc).__name__})
+            raise UnknownDispatchError(
+                f"Console outcome unknown; reconcile operation {operation_id} before retry"
+            ) from exc
+
+    async def _run_ssh_mutation(self, node_id: int, operation: str, action):
+        """Journal one guest SSH write attempt; never replay uncertain remote commands."""
+        self._assert_mutation_clear()
+        operation_id = uuid.uuid4().hex
+        self._dispatch_event(operation_id, "intent", {
+            "method": "SSH_MUTATION", "path": f"node/{node_id}/{operation}",
+            "lab_path": self._current_lab,
+        })
+        try:
+            result = await action()
+            self._dispatch_event(operation_id, "completed", {
+                "response_status": "locally_sent_unverified",
+            })
+            return result
+        except asyncio.CancelledError:
+            self._dispatch_event(operation_id, "unknown", {"reason": "client_cancelled"})
+            raise
+        except Exception as exc:
+            self._dispatch_event(operation_id, "unknown", {"reason": type(exc).__name__})
+            raise UnknownDispatchError(
+                f"SSH mutation outcome unknown; reconcile operation {operation_id} before retry"
+            ) from exc
+
     async def send_console(
         self,
         lab_path: str,
@@ -584,46 +1019,18 @@ class PNetLabClient:
         *,
         settle: float = 2.5,
         per_line: float = 0.7,
-        retries: int = 3,
+        retries: int = 1,
         retry_wait: float = 8.0,
     ) -> dict[str, Any]:
-        """Type command lines on a node's LIVE console via the Guacamole tunnel.
-
-        Each string in ``commands`` is typed followed by Enter.  Write-side only
-        (the terminal is graphical) — verify effects with
-        :meth:`export_node_config` / :meth:`get_node_config`.  Use for what
-        push_config can't do: VPCS IPs, IOL dot1Q subinterface IPs, live ``write
-        mem``, etc.  Node must be running.
-
-        A node's telnet console is single-connection; if it's held elsewhere (an
-        open browser console tab, or a stuck line from prior use) guacd closes
-        the tunnel with 1000/797.  This retries a few times with backoff so
-        transient contention self-heals.
-        """
+        """Type command lines once; local send completion needs remote verification."""
+        if retries != 1:
+            raise ValueError("Console replay is unsafe; retries must equal 1")
         await self._ensure_lab(lab_path)
-        try:
-            from websockets.exceptions import ConnectionClosed as closed
-        except ImportError:
-            closed = ()  # _open_console_ws will raise a clear PNetLabClientError
-
-        last: Exception | None = None
-        for attempt in range(1, max(1, retries) + 1):
-            try:
-                await self._send_console_once(node_id, commands, settle, per_line)
-                return {"node_id": node_id, "lines_sent": len(commands), "attempts": attempt}
-            except closed as exc:  # console contested — back off and retry
-                last = exc
-                logger.info(
-                    "Console for node %s closed (%s); attempt %d/%d, retrying in %.0fs",
-                    node_id, exc, attempt, retries, retry_wait,
-                )
-                if attempt < retries:
-                    await asyncio.sleep(retry_wait)
-        raise PNetLabClientError(
-            f"Console for node {node_id} was unavailable after {retries} attempts "
-            f"(single-connection — close any open browser console tab for it, or "
-            f"reload the node for a fresh console). Last: {last}"
+        await self._run_console_mutation(
+            node_id, commands,
+            lambda: self._send_console_once(node_id, commands, settle, per_line),
         )
+        return {"node_id": node_id, "lines_sent": len(commands), "attempts": 1}
 
     async def read_console(
         self,
@@ -635,18 +1042,19 @@ class PNetLabClient:
         per_line: float = 0.7,
         capture: float = 3.0,
     ) -> bytes:
-        """Capture a node's LIVE console as a PNG screenshot (the read side).
-
-        Opens the Guacamole tunnel, lets guacd replay the current terminal, then
-        (optionally) types ``commands`` and captures the resulting output. The
-        terminal is drawn as image tiles, so we reconstruct the framebuffer with
-        :class:`GuacScreen` and return PNG bytes — a vision model reads the text.
-
-        Doing type-then-read in one tunnel session avoids the single-connection
-        contention of ``send_console`` followed by a separate read. Node must be
-        running; close any open browser console tab first.
-        """
+        """Capture the console; typing commands uses the same one-shot journal."""
         await self._ensure_lab(lab_path)
+        action = lambda: self._read_console_once(
+            node_id, commands or [], settle, per_line, capture
+        )
+        if commands:
+            return await self._run_console_mutation(node_id, commands, action)
+        return await action()
+
+    async def _read_console_once(
+        self, node_id: int, commands: list[str], settle: float,
+        per_line: float, capture: float,
+    ) -> bytes:
         ws = await self._open_console_ws(node_id)
         screen = GuacScreen(1024, 768)
         leftover = ""
@@ -674,15 +1082,11 @@ class PNetLabClient:
 
         reader = asyncio.create_task(_pump())
         try:
-            await asyncio.sleep(settle)  # let guacd replay the current screen
-            if commands:
-                for line in commands:
-                    await _type(line)
-                    await asyncio.sleep(per_line)
-            else:
-                # nudge so a fresh prompt is drawn even on an idle console
-                await _type("")
-            await asyncio.sleep(capture)  # collect the resulting draws
+            await asyncio.sleep(settle)
+            for line in commands:
+                await _type(line)
+                await asyncio.sleep(per_line)
+            await asyncio.sleep(capture)
         finally:
             reader.cancel()
             try:
@@ -757,25 +1161,21 @@ class PNetLabClient:
         ``folder`` (current workspace folder), ``username``, ``role``, etc.
         """
         data = await self._api_get("/api/auth")
+        self._runtime_session = str(data.get("lab")) if isinstance(data, dict) else None
         return data if isinstance(data, dict) else {}
 
-    async def list_labs(self, folder: str = "/") -> Any:
+    async def list_labs(self, folder: str = "") -> Any:
         """List labs and subfolders in a workspace folder.
 
-        Uses ``/api/folders`` (root) or ``/api/folders/<path>`` (subfolder) — note
-        the endpoint has **no trailing slash** (``/api/folders/`` returns 60038).
+        Uses ``/api/folders?path=...`` with an explicit root or subfolder path.
         Returns each lab's name, full path (for open_lab/get_lab), and mtime.
         """
-        path = (folder or "/").strip()
-        if path in ("", "/"):
-            endpoint = "/api/folders"
-        else:
-            if not path.startswith("/"):
-                path = "/" + path
-            endpoint = "/api/folders" + "/".join(
-                urllib.parse.quote(seg) for seg in path.split("/")
-            )
-        data = await self._api_get(endpoint)
+        path = folder.strip()
+        if not path:
+            path = (await self.get_session_info()).get("folder") or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        data = await self._api_get("/api/folders", params={"path": path})
         labs = data.get("labs", []) if isinstance(data, dict) else []
         folders = data.get("folders", []) if isinstance(data, dict) else []
         return {

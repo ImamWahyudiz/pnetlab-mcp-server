@@ -1,0 +1,37 @@
+Connecting to host 192.168.10.20, port 5201
+[  5] local 192.168.10.10 port 56412 connected to 192.168.10.20 port 5201
+[  7] local 192.168.10.10 port 56414 connected to 192.168.10.20 port 5201
+[  9] local 192.168.10.10 port 56416 connected to 192.168.10.20 port 5201
+[ 11] local 192.168.10.10 port 56418 connected to 192.168.10.20 port 5201
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+[  5]   0.00-10.01  sec   113 MBytes  94.4 Mbits/sec  2554   12.7 KBytes       
+[  7]   0.00-10.01  sec   104 MBytes  87.2 Mbits/sec  2214   7.07 KBytes       
+[  9]   0.00-10.01  sec  87.4 MBytes  73.2 Mbits/sec  2125   1.41 KBytes       
+[ 11]   0.00-10.01  sec  97.4 MBytes  81.6 Mbits/sec  2389   8.48 KBytes       
+[SUM]   0.00-10.01  sec   401 MBytes   336 Mbits/sec  9282             
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[  5]  10.01-20.01  sec   118 MBytes  99.4 Mbits/sec  2695   5.66 KBytes       
+[  7]  10.01-20.01  sec   107 MBytes  89.7 Mbits/sec  2634   4.24 KBytes       
+[  9]  10.01-20.01  sec  80.5 MBytes  67.5 Mbits/sec  2005   9.90 KBytes       
+[ 11]  10.01-20.01  sec   104 MBytes  87.6 Mbits/sec  2444   11.3 KBytes       
+[SUM]  10.01-20.01  sec   410 MBytes   344 Mbits/sec  9778             
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[  5]  20.01-30.01  sec   127 MBytes   106 Mbits/sec  2274   7.07 KBytes       
+[  7]  20.01-30.01  sec  82.6 MBytes  69.3 Mbits/sec  2348   18.4 KBytes       
+[  9]  20.01-30.01  sec  60.9 MBytes  51.0 Mbits/sec  1777   18.4 KBytes       
+[ 11]  20.01-30.01  sec  75.4 MBytes  63.2 Mbits/sec  2092   4.24 KBytes       
+[SUM]  20.01-30.01  sec   346 MBytes   290 Mbits/sec  8491             
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-30.01  sec   358 MBytes   100 Mbits/sec  7523            sender
+[  5]   0.00-30.01  sec   357 MBytes  99.9 Mbits/sec                  receiver
+[  7]   0.00-30.01  sec   294 MBytes  82.0 Mbits/sec  7196            sender
+[  7]   0.00-30.01  sec   293 MBytes  81.9 Mbits/sec                  receiver
+[  9]   0.00-30.01  sec   229 MBytes  63.9 Mbits/sec  5907            sender
+[  9]   0.00-30.01  sec   228 MBytes  63.8 Mbits/sec                  receiver
+[ 11]   0.00-30.01  sec   277 MBytes  77.5 Mbits/sec  6925            sender
+[ 11]   0.00-30.01  sec   277 MBytes  77.4 Mbits/sec                  receiver
+[SUM]   0.00-30.01  sec  1.13 GBytes   324 Mbits/sec  27551             sender
+[SUM]   0.00-30.01  sec  1.13 GBytes   323 Mbits/sec                  receiver
+
+iperf Done.

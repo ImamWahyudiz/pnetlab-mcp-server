@@ -1,0 +1,63 @@
+{
+  "operation_id": "6352ea71-b15f-49f4-abe2-7076f9e99cc1",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:51:50.900307+00:00",
+  "status": "ready",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": null,
+    "require_tcp22": false
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "id": null,
+        "status": 2,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    },
+    {
+      "action": "rediscover",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "verification_failed",
+        "retryable": true
+      }
+    },
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.01600000000325963,
+      "response": {
+        "id": null,
+        "status": 2,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    },
+    {
+      "action": "rediscover",
+      "elapsed_seconds": 0.01600000000325963,
+      "response": {
+        "status": "ready",
+        "ssh_verified": true,
+        "experiment_address": null
+      }
+    },
+    {
+      "action": "set_address",
+      "elapsed_seconds": 0.01600000000325963,
+      "response": {
+        "status": "ready"
+      }
+    }
+  ],
+  "active_action": null,
+  "elapsed_seconds": 0.01600000000325963,
+  "finished_at": "2026-10-11T13:51:50.918059+00:00"
+}

@@ -11,6 +11,8 @@ import sys
 
 
 def main() -> None:
+    from .profiles import load_environment
+    load_environment()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",

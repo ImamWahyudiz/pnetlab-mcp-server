@@ -1,0 +1,46 @@
+{
+  "operation_id": "3273696a-30df-47ab-8add-266074c7c599",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:41:29.406949+00:00",
+  "status": "ready",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": "10.0.0.1",
+    "require_tcp22": true
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": 2
+      }
+    },
+    {
+      "action": "rediscover",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "ready",
+        "ssh_verified": true,
+        "experiment_address": null
+      }
+    },
+    {
+      "action": "set_address",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "ready"
+      }
+    },
+    {
+      "action": "tcp22",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "ready"
+      }
+    }
+  ],
+  "elapsed_seconds": 0.0,
+  "finished_at": "2026-10-11T13:41:29.406949+00:00"
+}

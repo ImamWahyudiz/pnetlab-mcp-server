@@ -1,0 +1,28 @@
+{
+  "operation_id": "d65f5430-fe36-48ab-ba1b-95852594ca76",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:50:15.714578+00:00",
+  "status": "requires_action",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": null,
+    "require_tcp22": false
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "id": null,
+        "status": 0,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    }
+  ],
+  "reason": "Node is stopped; start_if_stopped was not authorized",
+  "elapsed_seconds": 0.0,
+  "finished_at": "2026-10-11T13:50:15.714578+00:00"
+}

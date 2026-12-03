@@ -18,6 +18,12 @@ ENV/
 .env
 *.env
 !.env.example
+execution-profiles.json
+artifacts/executions/
+artifacts/ssh-hosts/
+.tmp/wheels/
+.tmp/uv-cache/
+.tmp/pytest-cache/
 
 # Tooling caches
 .pytest_cache/

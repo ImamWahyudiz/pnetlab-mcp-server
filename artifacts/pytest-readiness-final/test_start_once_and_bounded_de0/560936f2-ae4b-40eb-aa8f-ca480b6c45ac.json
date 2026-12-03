@@ -1,0 +1,58 @@
+{
+  "operation_id": "560936f2-ae4b-40eb-aa8f-ca480b6c45ac",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:50:15.729090+00:00",
+  "status": "timeout",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": null,
+    "require_tcp22": false
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "id": null,
+        "status": 0,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    },
+    {
+      "action": "start",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "success"
+      }
+    },
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.031000000017229468,
+      "response": {
+        "id": null,
+        "status": 0,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    },
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0470000000204891,
+      "response": {
+        "id": null,
+        "status": 0,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    }
+  ],
+  "active_action": "start",
+  "reason": "Infrastructure deadline exceeded; no trial/probe was attempted",
+  "elapsed_seconds": 0.0470000000204891,
+  "finished_at": "2026-10-11T13:50:15.765924+00:00"
+}

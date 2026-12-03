@@ -1,0 +1,52 @@
+{
+  "operation_id": "02f0b019-51aa-4389-abaa-61cfb0617931",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:50:15.701057+00:00",
+  "status": "failed",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": null,
+    "require_tcp22": true
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "id": null,
+        "status": 2,
+        "image": null,
+        "uuid": null,
+        "session": null
+      }
+    },
+    {
+      "action": "rediscover",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "ready",
+        "ssh_verified": true,
+        "experiment_address": null
+      }
+    },
+    {
+      "action": "set_address",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "ready"
+      }
+    },
+    {
+      "action": "tcp22",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "authentication_error"
+      }
+    }
+  ],
+  "active_action": "tcp22",
+  "reason": "TCP22 listener was not verified; inspect before retry",
+  "elapsed_seconds": 0.0,
+  "finished_at": "2026-10-11T13:50:15.702060+00:00"
+}

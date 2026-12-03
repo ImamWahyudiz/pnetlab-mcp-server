@@ -18,11 +18,14 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 dependencies = [
-    "mcp>=1.0.0,<2.0",
+    "mcp>=1.12.0,<2.0",
     "httpx>=0.25.0",
     "pydantic>=2.0.0",
     "websockets>=12.0",
     "pillow>=10.0",
+    "telnetlib3>=2.0.4,<5",
+    "asyncssh>=2.14,<3",
+    "python-dotenv>=1.0,<2",
 ]
 
 [project.optional-dependencies]
@@ -40,7 +43,9 @@ pnetlab-mcp-server = "pnetlab_mcp_server.__main__:main"
 packages = ["src/pnetlab_mcp_server"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/offline"]
+pythonpath = ["src"]
+cache_dir = ".tmp/pytest-cache"
 asyncio_mode = "auto"
 
 [tool.ruff]

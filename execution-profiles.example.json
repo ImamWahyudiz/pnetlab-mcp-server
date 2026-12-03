@@ -1,0 +1,27 @@
+{
+  "templates": {
+    "linux": {"profile": "linux"}
+  },
+  "images": {
+    "linux-debian-10": {
+      "username_env": "PNETLAB_DEBIAN10_USERNAME",
+      "password_env": "PNETLAB_DEBIAN10_PASSWORD"
+    }
+  },
+  "/example.unl": {
+    "1": {
+      "profile": "cisco",
+      "username": "operator",
+      "password_env": "LAB_CONSOLE_PASSWORD",
+      "enable_password_env": "LAB_ENABLE_PASSWORD"
+    },
+    "6": {
+      "profile": "linux",
+      "ssh_host": "192.0.2.10",
+      "ssh_port": 22,
+      "username": "labuser",
+      "ssh_key_file": "C:/Users/your-user/.ssh/lab_ed25519",
+      "ssh_known_hosts": "C:/Users/your-user/.ssh/known_hosts"
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "operation_id": "f2d291d1-423b-4d26-b4d9-d1e2724f11c4",
+  "lab_path": "/lab.unl",
+  "node_id": 2,
+  "started_at": "2026-10-11T13:40:32.512688+00:00",
+  "status": "failed",
+  "desired": {
+    "cidr": "10.0.0.2/24",
+    "gateway": null,
+    "require_tcp22": true
+  },
+  "steps": [
+    {
+      "action": "get_node",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": 2
+      }
+    },
+    {
+      "action": "rediscover",
+      "elapsed_seconds": 0.0,
+      "response": {
+        "status": "authentication_error"
+      }
+    }
+  ],
+  "reason": "Trusted SSH preflight failed",
+  "elapsed_seconds": 0.0,
+  "finished_at": "2026-10-11T13:40:32.513688+00:00"
+}

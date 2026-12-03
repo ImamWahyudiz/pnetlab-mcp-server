@@ -1,0 +1,1 @@
+{"fingerprint": "SHA256:ScZHaf99Q+nj7fUAebRgNexIW7+QMYQdYvisjYWY0+4", "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPkb8o9Cr7Ktiiw1oy3ZbqeCeiJ2ycg+RWH/r407H1mq", "management_interface": "eth1", "experiment_interface": "eth0", "uuid": "e815ba7e-13c1-4a54-a398-95b41be18af2", "image": "linux-debian-10"}

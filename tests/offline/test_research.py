@@ -1,0 +1,175 @@
+"""Evidence operations must not turn transport success into a semantic verdict."""
+
+import asyncio
+import hashlib
+from unittest.mock import AsyncMock
+
+import pytest
+
+from pnetlab_mcp_server import probes
+from pnetlab_mcp_server.bootstrap import _tcp22_listening, set_experiment_address
+from pnetlab_mcp_server.client import PNetLabClient
+from pnetlab_mcp_server.models import CommandResult
+
+
+def evidence(command="show version", status="completed", exit_code=None):
+    return CommandResult(
+        execution_id="e1", lab_path="/trial.unl", node_id=1, command=command,
+        started_at="now", timeout_seconds=30, status=status,
+        completion_verified=status == "completed", exit_code=exit_code,
+        raw_output="raw", output="Cisco IOS", command_success=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_reset_trial_preflights_all_hashes_before_mutation(tmp_path):
+    client = PNetLabClient()
+    artifact = tmp_path / "r1.cfg"
+    artifact.write_text("hostname R1\n", encoding="utf-8")
+    client.get_node = AsyncMock(return_value={"template": "iol", "config": "1"})
+    client.reset_push_boot_node = AsyncMock()
+    result = await client.reset_trial("trial", [
+        {"node_id": 1, "artifact_path": str(artifact), "sha256": "0" * 64},
+    ])
+    assert result["status"] == "failed"
+    client.reset_push_boot_node.assert_not_awaited()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reset_trial_reports_partial_and_stops(tmp_path):
+    client = PNetLabClient()
+    artifact = tmp_path / "r.cfg"
+    data = b"hostname R\n"
+    artifact.write_bytes(data)
+    def spec(nid):
+        return {"node_id": nid, "artifact_path": str(artifact),
+                "sha256": hashlib.sha256(data).hexdigest()}
+    client.get_node = AsyncMock(return_value={"template": "iol", "config": "1"})
+    client.reset_push_boot_node = AsyncMock(return_value={"status": "timeout"})
+    result = await client.reset_trial("trial", [spec(1), spec(2)])
+    assert result["status"] == "partial"
+    assert list(result["nodes"]) == ["1"]
+    assert client.reset_push_boot_node.await_count == 1
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_reset_trial_releases_session_lock_for_node_reset(tmp_path):
+    client = PNetLabClient()
+    artifact = tmp_path / "r.cfg"
+    data = b"hostname R\n"
+    artifact.write_bytes(data)
+    client.get_node = AsyncMock(return_value={"template": "iol", "config": "1"})
+
+    async def reset(*_args):
+        await asyncio.wait_for(client.get_node("trial", 1), 0.2)
+        return {"status": "ready"}
+
+    client.reset_push_boot_node = AsyncMock(side_effect=reset)
+    result = await client.reset_trial("trial", [{"node_id": 1,
+        "artifact_path": str(artifact), "sha256": hashlib.sha256(data).hexdigest()}])
+    assert result["status"] == "ready"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_router_bundle_preserves_cli_error_as_partial():
+    client = PNetLabClient()
+    client.execute_command = AsyncMock(return_value=evidence(status="timeout"))
+    result = await client.collect_router_evidence("trial", 1)
+    assert result["status"] == "partial"
+    assert result["commands"]["routing_table"]["raw_output"] == "raw"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_router_bundle_releases_lock_for_command_task():
+    client = PNetLabClient()
+    client.get_node = AsyncMock(return_value={})
+
+    async def command(*_args):
+        await asyncio.wait_for(client.get_node("trial", 1), 0.2)
+        return evidence()
+
+    client.execute_command = AsyncMock(side_effect=command)
+    result = await client.collect_router_evidence("trial", 1)
+    assert result["status"] == "completed"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_keeps_unmeasured_version_unknown():
+    client = PNetLabClient()
+    client.get_topology = AsyncMock(return_value={"lab": {}, "nodes": {
+        "1": {"status": 0, "template": "iol", "image": "x"}}, "networks": {}})
+    client.list_image_details = AsyncMock(return_value=[])
+    client.execute_command = AsyncMock()
+    result = await client.environment_snapshot("trial")
+    assert result["versions"]["1"]["runtime_version"] == "unknown"
+    client.execute_command.assert_not_awaited()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_releases_lock_for_version_command():
+    client = PNetLabClient()
+    client.get_topology = AsyncMock(return_value={"lab": {}, "nodes": {
+        "1": {"status": 2, "template": "iol", "image": "x"}}, "networks": {}})
+    client.list_image_details = AsyncMock(return_value=[])
+    client.get_node = AsyncMock(return_value={})
+
+    async def command(*_args):
+        await asyncio.wait_for(client.get_node("trial", 1), 0.2)
+        return evidence()
+
+    client.execute_command = AsyncMock(side_effect=command)
+    result = await client.environment_snapshot("trial")
+    assert result["versions"]["1"]["runtime_version"] == "Cisco IOS"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_traceroute_uses_numeric_experiment_source(monkeypatch):
+    client = PNetLabClient()
+    client.get_node = AsyncMock(return_value={"image": "linux-debian-10", "session": 1})
+    client.get_session_info = AsyncMock(return_value={})
+    execute = AsyncMock(return_value=evidence("traceroute", exit_code=0))
+    monkeypatch.setattr(probes, "execute", execute)
+    result = await client.probe_path("trial", 1, "10.3.0.10", 30, 8,
+                                     "eth0", "10.1.0.10")
+    assert result["completion_status"] == "completed"
+    command = execute.await_args.args[3]
+    assert "env LC_ALL=C traceroute -n -i eth0 -s 10.1.0.10 -m 8" in command
+    assert result["raw_output"] == "raw"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_traceroute_preserves_timeout(monkeypatch):
+    client = PNetLabClient()
+    client.get_node = AsyncMock(return_value={"image": "linux-debian-10", "session": 1})
+    client.get_session_info = AsyncMock(return_value={})
+    timed_out = evidence("traceroute", status="timeout")
+    timed_out.timed_out = True
+    timed_out.truncated = True
+    monkeypatch.setattr(probes, "execute", AsyncMock(return_value=timed_out))
+    result = await client.probe_path("trial", 1, "10.3.0.10", 30, 8,
+                                     "eth0", "10.1.0.10")
+    assert result["transport_status"] == "timeout"
+    assert result["timed_out"] and result["truncated"]
+    await client.close()
+
+
+def test_tcp22_listener_requires_experiment_binding():
+    assert _tcp22_listening("LISTEN 0 128 0.0.0.0:22 0.0.0.0:*", "10.3.0.10")
+    assert _tcp22_listening("LISTEN 0 128 10.3.0.10:22 0.0.0.0:*", "10.3.0.10")
+    assert not _tcp22_listening("LISTEN 0 128 192.168.1.10:22 0.0.0.0:*", "10.3.0.10")
+
+
+@pytest.mark.asyncio
+async def test_experiment_gateway_must_be_on_subnet():
+    client = PNetLabClient()
+    with pytest.raises(ValueError, match="experiment subnet"):
+        await set_experiment_address(client, "trial", 1, "10.1.0.10/24", gateway="10.3.0.1")
+    await client.close()

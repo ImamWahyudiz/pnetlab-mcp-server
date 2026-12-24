@@ -36,9 +36,7 @@ import asyncio
 import base64
 import hashlib
 import json
-import os
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 import logging
 import ssl
@@ -47,9 +45,10 @@ from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any
 
-import httpx
+import httpx2
 
 from .guac_screen import GuacScreen, parse_instructions
+from .journal import DispatchJournal
 from .models import CommandResult
 
 logger = logging.getLogger(__name__)
@@ -112,6 +111,7 @@ def _serialize_operations(cls):
                 and name not in {"execute_command", "get_running_config", "probe_host",
                                  "prepare_linux_node", "ensure_linux_ready", "reset_push_boot_node",
                                  "environment_snapshot", "collect_router_evidence",
+                                 "run_commands",
                                  "reset_trial", "probe_path"}):
             setattr(cls, name, wrap(method))
     return cls
@@ -121,7 +121,7 @@ def _serialize_operations(cls):
 class PNetLabClient:
     """Session-cookie based async client for a PNETLab server.
 
-    Call :meth:`login` before anything else.  The client keeps the httpx
+    Call :meth:`login` before anything else.  The client keeps the HTTP
     session (and its cookies) open across calls, and tracks which lab is
     currently bound to the session so it only re-opens when the target changes.
     """
@@ -137,23 +137,26 @@ class PNetLabClient:
         execution_profiles: dict | None = None,
         execution_log_dir: str | None = None,
         management_config: dict | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
         self.html_console = html_console
         self._verify_ssl = verify_ssl
-        self._client = httpx.AsyncClient(
+        self._client = httpx2.AsyncClient(
             base_url=self.base_url,
             verify=verify_ssl,
             timeout=timeout,
             follow_redirects=True,
+            transport=transport,
             headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
         )
         self._authenticated = False
         self._current_lab: str | None = None
         self.execution_profiles = execution_profiles or {}
         self.execution_log_dir = execution_log_dir or "artifacts/executions"
+        self.journal = DispatchJournal(Path(self.execution_log_dir) / "dispatch")
         self.management_config = management_config or {}
         self.runtime_bindings: dict = {}
         self.bootstrap_attempts: dict = {}
@@ -164,6 +167,11 @@ class PNetLabClient:
 
     @asynccontextmanager
     async def operation(self):
+        """Hold the PNETLab session; re-entrant within one task only.
+
+        Tasks spawned inside must not call back in: use asyncio.timeout, which stays in
+        this task, rather than asyncio.wait_for around code that takes the lock again.
+        """
         task = asyncio.current_task()
         if self._operation_owner is task:
             yield
@@ -190,7 +198,7 @@ class PNetLabClient:
     # --- low-level helpers -------------------------------------------------
 
     @staticmethod
-    def _parse(resp: httpx.Response) -> Any:
+    def _parse(resp: httpx2.Response) -> Any:
         """Validate a PNETLab JSON response and return its useful payload.
 
         PNETLab wraps most responses as ``{"code", "status", "message", ...}``.
@@ -220,38 +228,19 @@ class PNetLabClient:
 
     def _assert_mutation_clear(self) -> None:
         """A prior uncertain dispatch quarantines further mutations across restart."""
-        folder = Path(self.execution_log_dir) / "dispatch"
-        if not folder.exists():
-            return
-        for intent in folder.glob("*.intent.json"):
-            operation_id = intent.name.split(".", 1)[0]
-            completed = folder / f"{operation_id}.completed.json"
-            unknown = folder / f"{operation_id}.unknown.json"
-            try:
-                valid_completion = (
-                    not unknown.exists() and completed.exists()
-                    and (record := json.loads(completed.read_text(encoding="utf-8")))
-                    and record.get("operation_id") == operation_id
-                    and record.get("state") == "completed"
-                )
-            except (OSError, ValueError):
-                valid_completion = False
-            if not valid_completion:
-                raise UnknownDispatchError(
-                    f"Unresolved mutation {operation_id}; reconcile before any new mutation"
-                )
+        try:
+            operation_id = self.journal.unresolved()
+        except OSError as exc:
+            raise UnknownDispatchError(
+                f"Mutation journal is unreadable ({type(exc).__name__}); nothing was sent"
+            ) from exc
+        if operation_id:
+            raise UnknownDispatchError(
+                f"Unresolved mutation {operation_id}; reconcile before any new mutation"
+            )
 
     def _dispatch_event(self, operation_id: str, state: str, details: dict) -> None:
-        """Durable metadata only; never persist request bodies or credentials."""
-        folder = Path(self.execution_log_dir) / "dispatch"
-        folder.mkdir(parents=True, exist_ok=True)
-        event = {"operation_id": operation_id, "state": state,
-                 "at_utc": datetime.now(timezone.utc).isoformat(), **details}
-        path = folder / f"{operation_id}.{state}.json"
-        with path.open("xb") as stream:
-            stream.write((json.dumps(event, sort_keys=True) + "\n").encode())
-            stream.flush()
-            os.fsync(stream.fileno())
+        self.journal.record(operation_id, state, details)
 
     async def _request(self, method: str, path: str, *, retry: bool = True, **kw: Any) -> Any:
         """Read requests may re-authenticate; mutations are single-dispatch only."""
@@ -311,7 +300,7 @@ class PNetLabClient:
         """Authenticate via PNETLab's offline (local) login.
 
         Initial GET establishes Laravel's session and CSRF cookie before POST.
-        On success the session cookie is stored on the httpx client.
+        On success the session cookie is stored on the HTTP client.
         """
         # Always logout first to prevent "user already logged in" session locks
         try:
@@ -337,8 +326,7 @@ class PNetLabClient:
             ok = bool(body.get("result", False)) or body.get("status") == "success"
             msg = body.get("message") or body.get("data") if isinstance(body, dict) else ""
             if not ok:
-                logger.warning("Login response not ok: %r (status %r)", body, resp.status_code)
-                print(f"DEBUG LOGIN BODY: {body}")
+                logger.warning("Login rejected (HTTP %s)", resp.status_code)
         except Exception:
             # Some builds 302-redirect on success instead of returning JSON.
             ok = resp.status_code in (200, 302)
@@ -451,6 +439,11 @@ class PNetLabClient:
     ) -> CommandResult:
         from .execution import execute
         return await execute(self, lab_path, node_id, command, timeout_seconds, transport)
+
+    async def run_commands(self, lab_path: str, node_ids: list[int], commands: list[str],
+                           timeout_seconds: float = 60) -> dict:
+        from .batch import run_commands
+        return await run_commands(self, lab_path, node_ids, commands, timeout_seconds)
 
     async def get_running_config(self, lab_path: str, node_id: int,
                                  timeout_seconds: float = 60) -> CommandResult:

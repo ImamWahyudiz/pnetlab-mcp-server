@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import asyncssh
+import telnetlib3
 from pydantic import BaseModel, ConfigDict, Field
 
 from .client import PNetLabClientError, UnknownDispatchError
@@ -22,6 +24,8 @@ from .models import CommandResult
 from .profiles import resolve_profile, runtime_key
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+PROMPT_WINDOW = 4096
+PAGER = "--More--"
 ANSI = re.compile(r"\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
 CISCO_TEMPLATES = {"iol", "l2_iol", "l3_iol", "i86bi_linux", "csr1000vng", "vios", "viosl2"}
 
@@ -54,11 +58,30 @@ class ExecutionError(Exception):
 
 
 def clean_terminal(text: str) -> str:
-    text = ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
-    # Backspace erasure is common around IOS pagination markers.
-    while "\b" in text:
-        text = re.sub(r"[^\n\b]\x08|\x08", "", text)
-    return text.replace("\x00", "")
+    text = ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    if "\b" not in text:
+        return text
+    # IOS erases a pagination marker with a run of backspaces; each one takes back a
+    # character of the same line, and does nothing when none is left.
+    kept: list[str] = []
+    for char in text:
+        if char != "\b":
+            kept.append(char)
+        elif kept and kept[-1] != "\n":
+            kept.pop()
+    return "".join(kept)
+
+
+def last_lines(text: str) -> str:
+    """The end of ``text``, cut only at a line start so a prompt cannot match mid-line.
+
+    Without a usable line start, or behind a long run of blanks, all of it is returned.
+    """
+    window = text[-PROMPT_WINDOW:]
+    newline = window.find("\n")
+    if newline < 0 or len(window.rstrip()) < PROMPT_WINDOW // 2:
+        return text
+    return window[newline:]
 
 
 def device_profile(node: dict[str, Any], profile: ExecutionProfile) -> str:
@@ -87,8 +110,35 @@ def console_endpoint(base_url: str, node: dict, profile: ExecutionProfile) -> tu
     return host, int(port)
 
 
+async def open_console(host: str, port: int) -> tuple[Any, Any]:
+    """Open a Telnet console; an interrupted negotiation must not keep it occupied."""
+    clients = []
+
+    def remember(**options: Any) -> telnetlib3.TelnetClient:
+        clients.append(telnetlib3.TelnetClient(**options))
+        return clients[-1]
+
+    try:
+        return await telnetlib3.open_connection(
+            host,
+            port,
+            client_factory=remember,
+            encoding="utf8",
+            encoding_errors="replace",
+            # Decode as UTF-8 even when the console does not negotiate BINARY.
+            force_binary=True,
+            connect_minwait=0.05,
+        )
+    except BaseException:
+        for client in clients:
+            if client.writer is not None:
+                client.writer.close()
+        raise
+
+
 class TextExecution:
-    def __init__(self, client: Any, result: CommandResult, probe_source: tuple | None = None):
+    def __init__(self, client: Any, result: CommandResult, probe_source: tuple | None = None,
+                 whole_line_echo: bool = False):
         self.client = client
         self.result = result
         self.phase = "queue"
@@ -97,6 +147,8 @@ class TextExecution:
         self.profile = ExecutionProfile()
         self.prompt: re.Pattern | None = None
         self.probe_source = probe_source
+        self.whole_line_echo = whole_line_echo
+        self.echo_prefix = r"(?:^|\n)"
 
     def secret(self, name: str | None) -> str | None:
         if name is None:
@@ -123,25 +175,37 @@ class TextExecution:
             self.result.truncated = True
             raise ExecutionError("output_limit", "Output exceeded 4 MiB; evidence is incomplete")
 
+    def identify(self, node: dict, session_id: Any) -> tuple[str, tuple, dict | None]:
+        """Record what the node is and choose its profile; no I/O."""
+        r = self.result
+        r.node_name = node.get("name")
+        r.template = node.get("template")
+        r.image = node.get("image") or None
+        r.node_session_id = node.get("session")
+        r.session_id = session_id
+        self.profile = ExecutionProfile.model_validate(
+            resolve_profile(self.client.execution_profiles, r.lab_path, r.node_id, node)
+        )
+        if self.profile.username_env:
+            self.profile.username = os.environ.get(self.profile.username_env)
+        key = runtime_key(self.client, r.lab_path, r.node_id, node)
+        binding = self.client.runtime_bindings.get(key)
+        if binding:
+            self.profile = self.profile.model_copy(update=binding)
+        return device_profile(node, self.profile), key, binding
+
+    @staticmethod
+    def require_running(node: dict) -> None:
+        if int(node.get("status", 0)) != 2:
+            raise ExecutionError("connection_error", "Node is not running")
+
     async def run(self, required_profile: str | None = None) -> None:
         async with self.client.operation():
             self.phase = "discovery"
             r = self.result
             node = await self.client.get_node(r.lab_path, r.node_id)
-            r.node_name = node.get("name")
-            r.template = node.get("template")
-            r.image = node.get("image") or None
-            r.node_session_id = node.get("session")
-            r.session_id = (await self.client.get_session_info()).get("lab")
-            self.profile = ExecutionProfile.model_validate(
-                resolve_profile(self.client.execution_profiles, r.lab_path, r.node_id, node)
-            )
-            if self.profile.username_env:
-                self.profile.username = os.environ.get(self.profile.username_env)
-            key = runtime_key(self.client, r.lab_path, r.node_id, node)
-            binding = self.client.runtime_bindings.get(key)
-            if binding:
-                self.profile = self.profile.model_copy(update=binding)
+            session_id = (await self.client.get_session_info()).get("lab")
+            family, key, binding = self.identify(node, session_id)
             if self.probe_source:
                 interface, _address, _kind = self.probe_source
                 if interface == self.profile.management_interface:
@@ -155,7 +219,6 @@ class TextExecution:
                     raise ExecutionError(
                         "invalid_request", "Source differs from experiment interface"
                     )
-            family = device_profile(node, self.profile)
             if required_profile and family != required_profile:
                 raise ExecutionError(
                     "unsupported", f"This operation requires the {required_profile} profile"
@@ -166,8 +229,7 @@ class TextExecution:
             r.transport = chosen
             if hasattr(self.client, "_assert_mutation_clear"):
                 self.client._assert_mutation_clear()
-            if int(node.get("status", 0)) != 2:
-                raise ExecutionError("connection_error", "Node is not running")
+            self.require_running(node)
             if chosen == "ssh":
                 try:
                     await self.ssh()
@@ -179,73 +241,79 @@ class TextExecution:
                 await self.telnet(node, family)
 
     async def telnet(self, node: dict, family: str) -> None:
-        import telnetlib3
-
-        host, port = console_endpoint(self.client.base_url, node, self.profile)
-        self.result.endpoint = f"{host}:{port}"
-        self.phase = "connect"
-        reader, writer = await telnetlib3.open_connection(
-            host,
-            port,
-            encoding="utf8",
-            encoding_errors="replace",
-            connect_minwait=0.05,
-        )
+        reader, writer = await self.connect(node)
         try:
-            self.phase = "login"
-            writer.write("\r\n")
-            initial = await self.read_prompt(reader, writer, login=True)
-            last = clean_terminal(initial).rstrip().split("\n")[-1].strip()
-            if family == "cisco" and not re.fullmatch(r"[\w.:/-]+(?:\([^\r\n]*\))?[>#]", last):
-                raise ExecutionError("unsupported", "Unrecognized Cisco prompt")
-            if family == "vpcs" and not re.fullmatch(r"[\w.-]+(?:\[\d+\])?>", last):
-                raise ExecutionError("unsupported", "Unrecognized VPCS prompt")
-            if family == "cisco" and "(" in last:
-                raise ExecutionError(
-                    "unsupported", "Console is in configuration mode; return it to exec mode first"
-                )
-            stem = last[:-1]
-            self.prompt = re.compile(r"(?:^|\n)" + re.escape(stem) + r"[>#]\s*\Z")
-            if family == "cisco" and last.endswith(">"):
-                writer.write("enable\r\n")
-                enabled = await self.read_prompt(reader, writer, enable=True)
-                if not clean_terminal(enabled).rstrip().endswith("#"):
-                    raise ExecutionError(
-                        "authentication_error", "Privileged exec prompt was not obtained"
-                    )
-            if family == "cisco":
-                # Disable IOS pagination before collecting evidence. A --More--
-                # page is not a complete running-config or show command.
-                writer.write("terminal length 0\r\n")
-                await writer.drain()
-                setup = await self.read_prompt(reader, writer)
-                if re.search(
-                    r"(?m)^% (?:Invalid input|Incomplete command|Ambiguous command)",
-                    clean_terminal(setup),
-                ):
-                    raise ExecutionError("unsupported", "Could not disable console pagination")
-            self.phase = "command"
+            await self.prepare_console(reader, writer, family)
             is_read_only = bool(
                 re.match(r"^(?:show|ping|traceroute|trace)\b", self.result.command.strip(), re.I)
                 and not any(ch in self.result.command for ch in (";", "&", "|", ">", "<"))
             )
-            async def _send_cmd():
-                # Conservative: from this point delivery is possible, even if drain fails.
-                self.result.command_sent = True
-                writer.write(self.result.command + "\r\n")
-                await writer.drain()
-                await self.read_prompt(reader, writer, capture=True)
             if not is_read_only and hasattr(self.client, "_run_console_mutation"):
                 await self.client._run_console_mutation(
-                    self.result.node_id, [self.result.command], _send_cmd
+                    self.result.node_id, [self.result.command],
+                    lambda: self.send(reader, writer),
                 )
             else:
-                await _send_cmd()
-            self.result.status = "completed"
-            self.result.completion_verified = True
-            self.result.completion_method = "command_echo_and_prompt"
+                await self.send(reader, writer)
+            self.complete()
         finally:
             writer.close()
+
+    async def connect(self, node: dict) -> tuple[Any, Any]:
+        host, port = console_endpoint(self.client.base_url, node, self.profile)
+        self.result.endpoint = f"{host}:{port}"
+        self.phase = "connect"
+        return await open_console(host, port)
+
+    async def prepare_console(self, reader: Any, writer: Any, family: str) -> None:
+        """Reach a known exec prompt with pagination off."""
+        self.phase = "login"
+        writer.write("\r\n")
+        initial = await self.read_prompt(reader, writer, login=True)
+        last = clean_terminal(initial).rstrip().split("\n")[-1].strip()
+        if family == "cisco" and not re.fullmatch(r"[\w.:/-]+(?:\([^\r\n]*\))?[>#]", last):
+            raise ExecutionError("unsupported", "Unrecognized Cisco prompt")
+        if family == "vpcs" and not re.fullmatch(r"[\w.-]+(?:\[\d+\])?>", last):
+            raise ExecutionError("unsupported", "Unrecognized VPCS prompt")
+        if family == "cisco" and "(" in last:
+            raise ExecutionError(
+                "unsupported", "Console is in configuration mode; return it to exec mode first"
+            )
+        stem = last[:-1]
+        prompt = re.escape(stem) + "[>#]"
+        self.prompt = re.compile(rf"(?:^|\n){prompt}\s*\Z")
+        self.echo_prefix = rf"(?:^|\n)(?:{prompt} *)?"
+        if family == "cisco" and last.endswith(">"):
+            writer.write("enable\r\n")
+            enabled = await self.read_prompt(reader, writer, enable=True)
+            if not clean_terminal(enabled).rstrip().endswith("#"):
+                raise ExecutionError(
+                    "authentication_error", "Privileged exec prompt was not obtained"
+                )
+        if family == "cisco":
+            # Disable IOS pagination before collecting evidence. A --More--
+            # page is not a complete running-config or show command.
+            writer.write("terminal length 0\r\n")
+            await writer.drain()
+            setup = await self.read_prompt(reader, writer)
+            if re.search(
+                r"(?m)^% (?:Invalid input|Incomplete command|Ambiguous command)",
+                clean_terminal(setup),
+            ):
+                raise ExecutionError("unsupported", "Could not disable console pagination")
+
+    async def send(self, reader: Any, writer: Any) -> None:
+        self.phase = "command"
+        # Conservative: from this point delivery is possible, even if drain fails.
+        self.result.command_sent = True
+        writer.write(self.result.command + "\r\n")
+        await writer.drain()
+        await self.read_prompt(reader, writer, capture=True)
+
+    def complete(self) -> None:
+        self.result.status = "completed"
+        self.result.completion_verified = True
+        self.result.completion_method = "command_echo_and_prompt"
 
     async def read_prompt(
         self, reader: Any, writer: Any, *, login=False, enable=False, capture=False
@@ -254,6 +322,9 @@ class TextExecution:
         handled_pager = -1
         supplied_user = supplied_password = False
         pending = ""
+        echoed = not capture
+        # On a reused session, earlier text may mention this command; its echo is a line.
+        whole_line = re.compile(self.echo_prefix + re.escape(self.result.command) + r"[ \t]*\n")
         generic = re.compile(r"(?:^|\n)[\w.:/-]+(?:\([^\r\n]*\)|\[\d+\])?[>#]\s*\Z")
         while True:
             chunk = pending or await reader.read(4096)
@@ -265,7 +336,17 @@ class TextExecution:
                 self.append(chunk)
             elif len(buf.encode("utf-8")) > MAX_OUTPUT_BYTES:
                 raise ExecutionError("output_limit", "Console preamble exceeded 4 MiB")
-            text = clean_terminal(buf)
+            # Once the echoed line has ended nothing can erase it, so from there on
+            # only the end of the output decides completion.
+            text = clean_terminal(last_lines(buf) if capture and echoed else buf)
+            if echoed:
+                echo = True
+            elif self.whole_line_echo:
+                echo = echoed = bool(whole_line.search(text))
+            else:
+                echo_end = text.find(self.result.command)
+                echo = echo_end >= 0
+                echoed = echo and "\n" in text[echo_end:]
             if login and "Would you like to enter the initial configuration dialog?" in text:
                 raise ExecutionError(
                     "unsupported",
@@ -290,19 +371,18 @@ class TextExecution:
                 supplied_password = True
                 continue
             # Inspect the raw tail: terminal backspaces may erase the pager in cleaned text.
-            pager = list(re.finditer(r"--More--", buf))
-            if capture and pager and pager[-1].start() > handled_pager:
-                tail = clean_terminal(buf[pager[-1].end() :]).strip()
-                if not tail:
-                    writer.write(" ")
-                    handled_pager = pager[-1].start()
+            pager = buf.rfind(PAGER, max(0, len(buf) - PROMPT_WINDOW)) if capture else -1
+            if pager > handled_pager and not clean_terminal(buf[pager + len(PAGER) :]).strip():
+                writer.write(" ")
+                handled_pager = pager
             match = (self.prompt or generic).search(text)
-            echo = not capture or self.result.command in text
             if match and echo:
                 # A candidate prompt must remain the last received text. Silence alone
                 # never completes a command; both echo and the synchronized prompt do.
                 try:
-                    extra = await asyncio.wait_for(reader.read(4096), 0.15)
+                    # Not wait_for: on Python 3.11 it can swallow the caller's deadline.
+                    async with asyncio.timeout(0.15):
+                        extra = await reader.read(4096)
                 except asyncio.TimeoutError:
                     return buf
                 if not extra:
@@ -310,8 +390,6 @@ class TextExecution:
                 pending = extra
 
     async def ssh(self) -> None:
-        import asyncssh
-
         p, r = self.profile, self.result
         if not p.ssh_host or not p.username:
             raise ExecutionError("unsupported", "Linux requires a configured SSH host and username")
@@ -404,7 +482,7 @@ class TextExecution:
     def finish(self) -> None:
         r = self.result
         if r.transport == "telnet":
-            r.output = clean_terminal(r.raw_output).replace("--More--", "")
+            r.output = clean_terminal(r.raw_output).replace(PAGER, "")
             lines = r.output.splitlines()
             if lines and lines[0].strip() == r.command:
                 lines.pop(0)
@@ -431,6 +509,70 @@ class TextExecution:
                 setattr(r, field, value)
 
 
+def new_result(client: Any, lab_path: str, node_id: int, command: str,
+               timeout_seconds: float, transport: str = "auto") -> CommandResult:
+    return CommandResult(
+        execution_id=str(uuid.uuid4()),
+        lab_path=client._normalize_lab_path(lab_path),
+        node_id=node_id,
+        command=command,
+        transport=transport,
+        started_at=datetime.now(timezone.utc).isoformat(),
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def record_failure(runner: TextExecution, exc: BaseException) -> None:
+    """Describe a failure in the evidence without leaking what an API error may contain."""
+    result = runner.result
+    if isinstance(exc, asyncio.TimeoutError):
+        result.status = "timeout"
+        result.timed_out = True
+        result.timeout_phase = runner.phase
+        result.error = "Deadline exceeded; command may still be running if it was sent"
+    elif isinstance(exc, ExecutionError):
+        result.status = exc.status
+        result.error = str(exc)
+    elif isinstance(exc, asyncio.CancelledError):
+        result.status = "cancelled"
+        result.error = "Caller cancelled; remote command termination is not guaranteed"
+    elif isinstance(exc, UnknownDispatchError):
+        result.status = "connection_error"
+        result.error = str(exc)
+    elif isinstance(exc, PNetLabClientError):
+        if exc.code == 403 or "do not have permission" in exc.message.lower():
+            result.status = "permission_denied"
+            result.error = "PNETLab denied this account access to the requested resource"
+        elif exc.code in {401, 412} or "90001" in exc.message:
+            result.status = "authentication_error"
+            result.error = "PNETLab authentication failed"
+        else:
+            result.status = "connection_error"
+            result.error = f"PNETLab request failed (code {exc.code})"
+    elif isinstance(exc, (OSError, ValueError)):
+        result.status = "connection_error" if isinstance(exc, OSError) else "invalid_request"
+        result.error = f"Execution configuration or connection failed ({type(exc).__name__})"
+    else:
+        # API errors can contain cookies or response bodies; never log those here.
+        result.status = "internal_error"
+        result.error = f"Execution failed ({type(exc).__name__})"
+
+
+def persist(client: Any, result: CommandResult, started: float) -> None:
+    result.finished_at = datetime.now(timezone.utc).isoformat()
+    result.duration_ms = round((time.monotonic() - started) * 1000, 3)
+    if client.execution_log_dir:
+        try:
+            directory = Path(client.execution_log_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            result.log_path = str((directory / f"{result.execution_id}.json").resolve())
+            with open(result.log_path, "x", encoding="utf-8") as handle:
+                handle.write(result.model_dump_json(indent=2))
+        except OSError as exc:
+            result.log_path = None
+            result.log_error = f"Evidence could not be persisted ({type(exc).__name__})"
+
+
 async def execute(
     client: Any,
     lab_path: str,
@@ -442,15 +584,7 @@ async def execute(
     probe_source: tuple | None = None,
 ) -> CommandResult:
     start = time.monotonic()
-    result = CommandResult(
-        execution_id=str(uuid.uuid4()),
-        lab_path=client._normalize_lab_path(lab_path),
-        node_id=node_id,
-        command=command,
-        transport=transport,
-        started_at=datetime.now(timezone.utc).isoformat(),
-        timeout_seconds=timeout_seconds,
-    )
+    result = new_result(client, lab_path, node_id, command, timeout_seconds, transport)
     runner = TextExecution(client, result, probe_source)
     try:
         if (
@@ -466,51 +600,18 @@ async def execute(
                 "invalid_request", "Use one nonempty command, node_id > 0, and timeout in (0, 600]"
             )
         await asyncio.wait_for(runner.run(required_profile), timeout_seconds)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
         if hasattr(client, "_assert_mutation_clear"):
             client._assert_mutation_clear()
-        result.status = "timeout"
-        result.timed_out = True
-        result.timeout_phase = runner.phase
-        result.error = "Deadline exceeded; command may still be running if it was sent"
-    except ExecutionError as exc:
-        result.status = exc.status
-        result.error = str(exc)
-    except asyncio.CancelledError:
-        result.status = "cancelled"
-        result.error = "Caller cancelled; remote command termination is not guaranteed"
-        raise
+        record_failure(runner, exc)
     except UnknownDispatchError:
         raise
-    except PNetLabClientError as exc:
-        if exc.code == 403 or "do not have permission" in exc.message.lower():
-            result.status = "permission_denied"
-            result.error = "PNETLab denied this account access to the requested resource"
-        elif exc.code in {401, 412} or "90001" in exc.message:
-            result.status = "authentication_error"
-            result.error = "PNETLab authentication failed"
-        else:
-            result.status = "connection_error"
-            result.error = f"PNETLab request failed (code {exc.code})"
-    except (OSError, ValueError) as exc:
-        result.status = "connection_error" if isinstance(exc, OSError) else "invalid_request"
-        result.error = f"Execution configuration or connection failed ({type(exc).__name__})"
+    except asyncio.CancelledError as exc:
+        record_failure(runner, exc)
+        raise
     except Exception as exc:
-        # API errors can contain cookies or response bodies; never log those here.
-        result.status = "internal_error"
-        result.error = f"Execution failed ({type(exc).__name__})"
+        record_failure(runner, exc)
     finally:
         runner.finish()
-        result.finished_at = datetime.now(timezone.utc).isoformat()
-        result.duration_ms = round((time.monotonic() - start) * 1000, 3)
-        if client.execution_log_dir:
-            try:
-                directory = Path(client.execution_log_dir)
-                directory.mkdir(parents=True, exist_ok=True)
-                result.log_path = str((directory / f"{result.execution_id}.json").resolve())
-                with open(result.log_path, "x", encoding="utf-8") as handle:
-                    handle.write(result.model_dump_json(indent=2))
-            except OSError as exc:
-                result.log_path = None
-                result.log_error = f"Evidence could not be persisted ({type(exc).__name__})"
+        persist(client, result, start)
     return result

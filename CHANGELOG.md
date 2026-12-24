@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-25 — Current MCP SDK and batched reads
+
+### Added
+
+- `run_commands`: read-only `show`, `ping` and `traceroute` on several Cisco/VPCS nodes in one call. Nodes run in parallel over one console session each, with one evidence file per command.
+- `get_lab(summary=true)`: names, types, status and wiring only.
+- Read-only and destructive hints on every tool.
+
+### Changed
+
+- Requires Python 3.11 and the MCP Python SDK 2; HTTP uses httpx2. Clients that use the earlier `initialize` handshake keep working. Existing tool names, arguments and result shapes are unchanged.
+- Expected failures are returned as MCP errors with their message; internal errors are only logged.
+- `collect_router_evidence` and the Cisco part of `environment_snapshot` use one console session per router. After a command that does not complete, the remaining ones for that router are reported with `command_sent=false`.
+- The dispatch journal is read once per check and verified completions are remembered, so the check no longer grows with the evidence history.
+- Long console output is processed in linear time.
+- SSH rediscovery scans and verifies candidates in parallel.
+
+### Fixed
+
+- Pagination markers erased with backspaces no longer leave residue in cleaned output; `raw_output` was not affected.
+- A rejected login no longer writes the server response to stdout, which is the MCP channel.
+- A deadline or cancellation during Telnet negotiation closes the console instead of leaving it occupied until the server restarts.
+- A deadline or cancellation that arrives together with console output is no longer lost.
+- Non-ASCII console text is decoded as UTF-8 even when the console does not negotiate binary mode.
+- An unreadable journal folder blocks mutations instead of raising an unrelated error.
+- Offline tests no longer write into the working directory's evidence folder.
+
 ## 2026-10-09 — TOPO-01 evidence workflow
 
 This fork now records the work completed after the upstream README snapshot.

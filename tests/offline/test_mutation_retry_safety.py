@@ -3,7 +3,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2
 import pytest
 
 from pnetlab_mcp_server.client import PNetLabClient, PNetLabClientError, UnknownDispatchError
@@ -24,7 +24,7 @@ def events(tmp_path, state):
 async def test_mutation_intent_precedes_http_and_no_replay_on_connection_loss(tmp_path):
     async def fail(*args, **kwargs):
         assert len(events(tmp_path, 'intent')) == 1
-        raise httpx.ReadError('lost after send')
+        raise httpx2.ReadError('lost after send')
     client = client_with_fake(tmp_path, fail)
     with pytest.raises(UnknownDispatchError):
         await client._api_post('/api/labs/session/nodes/wipe', {'id': 1})
@@ -101,7 +101,7 @@ async def test_process_crash_after_intent_leaves_unresolved_marker(tmp_path):
 
 @pytest.mark.asyncio
 async def test_restart_quarantines_unresolved_mutation(tmp_path):
-    first = client_with_fake(tmp_path, httpx.ReadError('ambiguous'))
+    first = client_with_fake(tmp_path, httpx2.ReadError('ambiguous'))
     with pytest.raises(UnknownDispatchError):
         await first._api_post('/api/labs/session/nodes/wipe', {'id': 1})
     restarted = client_with_fake(tmp_path, object())
@@ -313,7 +313,7 @@ async def test_initial_dialog_probe_journal_precedes_telnet_keystroke(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_session_rebind_blocked_when_mutation_unresolved(tmp_path):
-    first = client_with_fake(tmp_path, httpx.ReadError('ambiguous'))
+    first = client_with_fake(tmp_path, httpx2.ReadError('ambiguous'))
     with pytest.raises(UnknownDispatchError):
         await first._api_post('/api/labs/session/nodes/wipe', {'id': 1})
     client = client_with_fake(tmp_path, [object(), object()])

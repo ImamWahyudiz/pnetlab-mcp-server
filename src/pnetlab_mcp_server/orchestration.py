@@ -10,8 +10,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+
 from .client import PNetLabClientError, UnknownDispatchError
-from .execution import ExecutionProfile, console_endpoint
+from .execution import ExecutionProfile, console_endpoint, open_console
 from .profiles import resolve_profile
 
 
@@ -25,8 +26,6 @@ def _acknowledged(reply: object) -> bool:
 
 async def _dismiss_initial_cisco_dialog(client, lab_path: str, node_id: int) -> bool:
     """Decline IOS setup only after its exact first-boot question is observed."""
-    import telnetlib3
-
     node = await client.get_node(lab_path, node_id)
     if node.get("template") not in {"iol", "i86bi_linux"}:
         return False
@@ -35,22 +34,22 @@ async def _dismiss_initial_cisco_dialog(client, lab_path: str, node_id: int) -> 
     )
     host, port = console_endpoint(client.base_url, node, profile)
     async def action() -> bool:
-        reader, writer = await telnetlib3.open_connection(
-            host, port, encoding="utf8", encoding_errors="replace", connect_minwait=0.05
-        )
+        reader, writer = await open_console(host, port)
         try:
             writer.write("\r\n")
             buffer = ""
             for _ in range(20):
                 try:
-                    buffer += await asyncio.wait_for(reader.read(4096), 0.5)
+                    async with asyncio.timeout(0.5):
+                        buffer += await reader.read(4096)
                 except asyncio.TimeoutError:
                     continue
                 if "Would you like to enter the initial configuration dialog? [yes/no]:" in buffer:
                     writer.write("no\r\n")
                     await writer.drain()
                     try:
-                        response = await asyncio.wait_for(reader.read(4096), 3)
+                        async with asyncio.timeout(3):
+                            response = await reader.read(4096)
                         if "Press RETURN to get started!" in response:
                             writer.write("\r\n")
                             await writer.drain()

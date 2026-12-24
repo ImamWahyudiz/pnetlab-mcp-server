@@ -32,6 +32,7 @@ Existing screenshot and send-only tools remain available. No OCR is used.
 | Tool | Inputs | Result |
 | --- | --- | --- |
 | `execute_command` | `lab_path`, `node_id`, `command`, `timeout_seconds=30`, `transport="auto"` | `CommandResult` |
+| `run_commands` | `lab_path`, `node_ids`, `commands`, `timeout_seconds=60` | Per node and command: cleaned output, status and `log_path` of the full evidence |
 | `get_running_config` | `lab_path`, `node_id`, `timeout_seconds=60` | Cisco `show running-config` evidence; never exports to startup-config |
 | `probe_host` | `lab_path`, `node_id`, IP `target`, `kind="ping"` or `"tcp"`, `port=22`, `count=3`, `timeout_seconds=15` | Source identity, observation and nested command evidence |
 | `list_image_details` | Optional `template` (empty means all installed templates) | Exact default/available image identifiers plus original image option schema |
@@ -59,9 +60,8 @@ Console-port timeouts are connectivity observations, not proof of a role restric
 
 ## Configure and start
 
-Install with `pip install -e '.[dev]'` or `uv sync --extra dev`.
-The added transport dependencies are `telnetlib3` and `asyncssh`.
-MCP SDK 1.12 or newer is required for structured tool output.
+Install with `uv sync --extra dev` or `pip install -e '.[dev]'` on Python 3.11 or newer.
+The server uses the MCP Python SDK 2.
 Restart the MCP server process after installation so it advertises the new tools.
 Merely editing this checkout does not reload an already-running connector.
 
@@ -122,7 +122,7 @@ Debian guest after trusted VNC login; `execute_command` itself never changes it.
   terminated. Caller cancellation also closes resources and records evidence.
 - Output is limited to 4 MiB of decoded UTF-8 text across captured streams;
   exceeding it produces `output_limit`, `truncated=true`, and no verified completion.
-- One command per call, without control characters/newlines. Supported Cisco
+- One command per `execute_command` call, without control characters/newlines. Supported Cisco
   calls start in exec mode and automatically request `enable` when needed;
   configuration-mode consoles are rejected. Interactive dialogs, configuration
   mode transitions and commands which change the hostname are not supported by
@@ -133,6 +133,25 @@ and old tools within one client so another call cannot switch the bound lab or
 use its console halfway through an operation. It cannot lock browser consoles,
 other processes or another client sharing the PNETLab account. Use a dedicated
 account and close competing console connections; do not reset a node to take over.
+
+### Several commands or nodes: `run_commands`
+
+- Only `show`, `ping` and `traceroute` with a literal target are accepted, plus
+  the IOS filters `include`, `exclude`, `begin`, `section` and `count`. Probe
+  options are bounded (`repeat`/`-c` up to 99, `timeout` up to 9). Pipes that write
+  a file, filesystem arguments such as `flash:`, control characters and anything else reject the whole call before
+  a connection is opened.
+- Cisco and VPCS only. A Linux node is reported as `unsupported`; use
+  `execute_command` for it.
+- Up to ten nodes run at the same time, each over one console session, with at most
+  200 commands per call. `timeout_seconds` covers the whole call.
+- A node stops at its first command that does not complete, because late output
+  could be mistaken for the next answer. Its remaining commands are `cancelled`
+  with `command_sent=false`. Other nodes continue.
+- `status="partial"` means at least one command did not complete, was truncated or
+  returned a CLI error. `log_path` holds the same `CommandResult` evidence that
+  `execute_command` returns, including `raw_output`.
+- An uncertain mutation, also one from another process, stops further sends.
 
 Each command writes a UUID-named JSON file under `PNETLAB_EXECUTION_LOG_DIR`
 (default `artifacts/executions` in the MCP working directory). A direct Python

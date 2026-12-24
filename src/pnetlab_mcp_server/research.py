@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx2
+
+from .batch import MAX_NODES_AT_ONCE, answered, execute_batch
 from .client import PNetLabClientError, UnknownDispatchError
 
 
@@ -29,6 +33,13 @@ def _save(client, result: dict) -> dict:
     return result
 
 
+def _reason(exc: Exception) -> str:
+    """Transport errors can quote the request, so only their type is kept."""
+    if isinstance(exc, httpx2.HTTPError):
+        return f"PNETLab request failed ({type(exc).__name__})"
+    return str(exc)
+
+
 async def environment_snapshot(client, lab_path: str, version_timeout: float = 30) -> dict:
     """Combine one topology snapshot with measured version evidence where available."""
     path = client._normalize_lab_path(lab_path)
@@ -43,18 +54,31 @@ async def environment_snapshot(client, lab_path: str, version_timeout: float = 3
         templates = {n.get("template") for n in nodes.values() if n.get("template")}
         for template in sorted(templates):
             result["images"].extend(await client.list_image_details(template))
-        for nid, node in nodes.items():
-            version = {"runtime_version": "unknown", "evidence": None}
-            if int(node.get("status", 0)) == 2:
-                command = ("cat /etc/os-release" if node.get("image") == "linux-debian-10"
-                           else "show version")
-                evidence = await client.execute_command(path, int(nid), command,
-                                                        version_timeout)
-                version["evidence"] = evidence.model_dump()
-                if (evidence.status == "completed" and evidence.completion_verified
-                        and not evidence.truncated and evidence.command_success is not False):
-                    version["runtime_version"] = evidence.output
-            result["versions"][str(nid)] = version
+        running = [int(nid) for nid, node in nodes.items() if int(node.get("status", 0)) == 2]
+        guests = [nid for nid in running if nodes[str(nid)].get("image") == "linux-debian-10"]
+        consoles = [nid for nid in running if nid not in guests]
+        measured, unmeasured = {}, {}
+        if consoles:
+            rounds = math.ceil(len(consoles) / MAX_NODES_AT_ONCE)
+            try:
+                batch = await execute_batch(client, path, consoles, ["show version"],
+                                            version_timeout * rounds, version_timeout)
+                measured = {nid: rows[0] for nid, rows in batch.items()}
+            except UnknownDispatchError:
+                raise
+            except (PNetLabClientError, httpx2.HTTPError) as exc:
+                unmeasured = {nid: {"error": _reason(exc)} for nid in consoles}
+        for nid in guests:
+            measured[nid] = await client.execute_command(
+                path, nid, "cat /etc/os-release", version_timeout)
+        for nid in nodes:
+            evidence = measured.get(int(nid))
+            result["versions"][str(nid)] = {
+                "runtime_version": evidence.output if evidence and answered(evidence)
+                else "unknown",
+                "evidence": evidence.model_dump() if evidence else None,
+                **unmeasured.get(int(nid), {}),
+            }
     except (PNetLabClientError, ValueError) as exc:
         result["status"] = "permission_denied" if getattr(exc, "code", None) == 403 else "failed"
         result["error"] = str(exc)
@@ -84,16 +108,15 @@ async def collect_router_evidence(client, lab_path: str, node_id: int,
     try:
         if not 1 <= timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be 1..120")
-        for name, command in ROUTER_COMMANDS.items():
-            evidence = await client.execute_command(path, node_id, command,
-                                                    timeout_seconds)
+        batch = await execute_batch(client, path, [node_id], list(ROUTER_COMMANDS.values()),
+                                    timeout_seconds * len(ROUTER_COMMANDS), timeout_seconds)
+        for name, evidence in zip(ROUTER_COMMANDS, batch[node_id]):
             result["commands"][name] = evidence.model_dump()
-            if (evidence.status != "completed" or not evidence.completion_verified
-                    or evidence.truncated or evidence.command_success is False):
+            if not answered(evidence):
                 result["status"] = "partial"
-    except (PNetLabClientError, ValueError) as exc:
+    except (PNetLabClientError, ValueError, httpx2.HTTPError) as exc:
         result["status"] = "permission_denied" if getattr(exc, "code", None) == 403 else "failed"
-        result["error"] = str(exc)
+        result["error"] = _reason(exc)
     finally:
         result["finished_at"] = _now()
         result["duration_ms"] = round((time.monotonic() - started) * 1000, 3)

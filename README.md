@@ -20,6 +20,8 @@ mentah; interpretasi semantic atau PASS/FAIL dilakukan oleh sistem pemanggil.
 - Pembacaan running-config dan startup-config secara terpisah.
 - `execute_command` dengan raw output, status completion, timeout, truncation,
   stderr, exit code bila tersedia, dan log operasi.
+- `run_commands` untuk membaca banyak command `show`/`ping`/`traceroute` dari
+  beberapa node Cisco/VPCS sekaligus, dengan satu sesi console per node.
 - Console interaktif melalui Guacamole untuk bootstrap dan konfigurasi runtime.
 - Profil execution berdasarkan override node, image, lalu template.
 - Bootstrap Linux melalui console, pinned SSH host key, UUID guest, dan
@@ -31,11 +33,19 @@ mentah; interpretasi semantic atau PASS/FAIL dilakukan oleh sistem pemanggil.
 
 ## Instalasi
 
+Butuh Python 3.11 atau lebih baru. Dengan [uv](https://docs.astral.sh/uv/),
+versi dependensi mengikuti `uv.lock`:
+
+```powershell
+uv sync --extra dev
+.venv\Scripts\python.exe -m pnetlab_mcp_server
+```
+
+Tanpa uv:
+
 ```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-python -m pnetlab_mcp_server
+.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
 Server menggunakan MCP melalui stdio. MCP client harus menjalankan interpreter
@@ -90,6 +100,33 @@ python scripts/run_golden_mcp.py `
 ```
 
 Launcher harus memeriksa capability `ensure_linux_ready`, `reset_trial`, `execute_command`, dan `probe_host`, lalu menutup sesi setelah run. Jangan memakai kembali output directory yang sudah ada.
+
+## Memilih tool baca
+
+| Kebutuhan | Tool |
+|---|---|
+| Beberapa command `show`, atau beberapa router | `run_commands` |
+| Satu command apa pun, termasuk Linux | `execute_command` |
+| Bundel routing, OSPF, ACL, dan config satu router | `collect_router_evidence` |
+| Nama node, status, dan wiring saja | `get_lab` dengan `summary=true` |
+
+```json
+{
+  "lab_path": "/topo01-mcp-trial.unl",
+  "node_ids": [1, 3, 4],
+  "commands": ["show ip ospf neighbor", "show run | section router ospf"],
+  "timeout_seconds": 60
+}
+```
+
+`run_commands` menolak command yang dapat mengubah state sebelum membuka
+koneksi. Node diproses paralel dan kegagalan satu node tidak menghentikan node
+lain. Setiap command meninggalkan file evidence sendiri di `log_path`. Rincian
+kontraknya ada di [`docs/text-execution.md`](docs/text-execution.md).
+
+Kegagalan yang diperkirakan, misalnya node tidak ditemukan atau request ditolak
+PNETLab, dikembalikan sebagai error MCP dengan pesan aslinya. Kegagalan internal
+hanya dicatat di log server.
 
 ## Alur umum
 
@@ -150,11 +187,11 @@ Polling hanya berlaku untuk readiness read-only. Start node, perubahan alamat, d
 ## Pengembangan
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/offline
+.\.venv\Scripts\python.exe -m pytest -q -n 4 tests/offline
 .\.venv\Scripts\python.exe -m compileall -q src/pnetlab_mcp_server
 ```
 
-Unit test offline tidak memerlukan PNETLab. Test live memerlukan server,
+Unit test offline tidak memerlukan PNETLab dan hanya menulis ke folder sementara. Test live memerlukan server,
 kredensial, image, dan jaringan yang sesuai.
 
 ## Lisensi

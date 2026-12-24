@@ -5,12 +5,11 @@ import json
 from contextlib import asynccontextmanager
 
 import asyncssh
-import httpx
+import httpx2
 import pytest
-import respx
 
 from pnetlab_mcp_server import execution
-from pnetlab_mcp_server.client import PNetLabClient
+from pnetlab_mcp_server.client import PNetLabClient, PNetLabClientError
 from pnetlab_mcp_server.models import CommandResult
 
 
@@ -287,85 +286,83 @@ async def test_ssh_real_streams_and_host_key_check(monkeypatch, tmp_path, mode):
         await server.wait_closed()
 
 
+def fake_api(routes):
+    """Serve canned replies per (method, path, sorted query); record every request."""
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        reply = routes[(request.method, request.url.path, tuple(sorted(request.url.params.items())))]
+        return reply.pop(0) if isinstance(reply, list) else reply
+
+    return httpx2.MockTransport(handler), seen
+
+
+def reply(body, status=200, **kwargs):
+    return httpx2.Response(status, json=body, **kwargs)
+
+
 @pytest.mark.asyncio
 async def test_inventory_queries_preserve_choices_and_reauth_binding():
-    client = PNetLabClient("http://pnet.test")
+    lab = {"file": "a.unl", "path": "/nested folder/a.unl"}
+    images = {"value": "one.bin", "options": {"one.bin": "One", "two.bin": "Two"}}
+    transport, seen = fake_api({
+        ("GET", "/api/folders", (("path", "/nested folder"),)):
+            reply({"data": {"labs": [lab], "folders": []}}),
+        ("GET", "/api/list/templates/iol", ()): reply({"data": {"options": {"image": images}}}),
+        ("GET", "/api/labs/session/topology", ()): [
+            reply({"code": 401, "message": "90001"}, 401), reply({"data": {"nodes": {}}})],
+        ("GET", "/store/public/auth/login/logout", ()): reply({}),
+        ("GET", "/", ()): httpx2.Response(
+            200, headers={"set-cookie": "XSRF-TOKEN=test-token; Path=/"}),
+        ("POST", "/store/public/auth/login/login", ()): reply({"result": True}),
+        ("POST", "/api/labs/session/factory/create", ()): reply({"code": 200}),
+    })
+    client = PNetLabClient("http://pnet.test", transport=transport)
     client._authenticated = True
     client._current_lab = "/a.unl"
-    with respx.mock:
-        folders = respx.get("http://pnet.test/api/folders", params={"path": "/nested folder"}).mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "labs": [{"file": "a.unl", "path": "/nested folder/a.unl"}],
-                        "folders": [],
-                    }
-                },
-            )
-        )
-        assert (await client.list_labs("nested folder"))["labs"][0]["name"] == "a.unl"
-        assert folders.called
-        respx.get("http://pnet.test/api/list/templates/iol").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "options": {
-                            "image": {
-                                "value": "one.bin",
-                                "options": {"one.bin": "One", "two.bin": "Two"},
-                            }
-                        }
-                    }
-                },
-            )
-        )
-        assert (await client.list_image_details("iol"))[0]["image_options"]["two.bin"] == "Two"
-        route = respx.get("http://pnet.test/api/labs/session/topology").mock(
-            side_effect=[
-                httpx.Response(401, json={"code": 401, "message": "90001"}),
-                httpx.Response(200, json={"data": {"nodes": {}}}),
-            ]
-        )
-        respx.get("http://pnet.test/").mock(
-            return_value=httpx.Response(200, headers={"set-cookie": "XSRF-TOKEN=test-token; Path=/"})
-        )
-        login = respx.post("http://pnet.test/store/public/auth/login/login").mock(
-            return_value=httpx.Response(200, json={"result": True})
-        )
-        rebind = respx.post("http://pnet.test/api/labs/session/factory/create").mock(
-            return_value=httpx.Response(200, json={"code": 200})
-        )
-        await client.list_nodes("a")
-        assert login.calls.last.request.headers["X-XSRF-TOKEN"] == "test-token"
-        assert route.call_count == 2 and rebind.called
-        assert client._current_lab == "/a.unl"
+    assert (await client.list_labs("nested folder"))["labs"][0]["name"] == "a.unl"
+    assert (await client.list_image_details("iol"))[0]["image_options"]["two.bin"] == "Two"
+    await client.list_nodes("a")
+    paths = [request.url.path for request in seen]
+    login = seen[paths.index("/store/public/auth/login/login")]
+    assert login.headers["X-XSRF-TOKEN"] == "test-token"
+    assert paths.count("/api/labs/session/topology") == 2
+    assert paths.count("/api/labs/session/factory/create") == 1
+    assert client._current_lab == "/a.unl"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_login_leaks_nothing_to_stdout_or_log(capsys, caplog):
+    transport, _ = fake_api({
+        ("GET", "/store/public/auth/login/logout", ()): reply({}),
+        ("GET", "/", ()): httpx2.Response(200),
+        ("POST", "/store/public/auth/login/login", ()):
+            reply({"result": False, "message": "denied", "echo": "sensitive-body"}),
+    })
+    client = PNetLabClient("http://pnet.test", transport=transport)
+    with pytest.raises(PNetLabClientError, match="denied"):
+        await client.login()
+    # stdout carries the MCP protocol; a stray print corrupts the session.
+    assert capsys.readouterr().out == ""
+    assert "sensitive-body" not in caplog.text
     await client.close()
 
 
 @pytest.mark.asyncio
 async def test_default_folder_uses_account_context_and_explicit_root_stays_explicit():
-    from pnetlab_mcp_server.client import PNetLabClientError
-
-    client = PNetLabClient("http://pnet.test")
+    transport, _ = fake_api({
+        ("GET", "/api/auth", ()): reply({"data": {"folder": "/account"}}),
+        ("GET", "/api/folders", (("path", "/account"),)):
+            reply({"data": {"labs": [], "folders": []}}),
+        ("GET", "/api/folders", (("path", "/"),)): reply({"code": 403, "message": "denied"}, 403),
+    })
+    client = PNetLabClient("http://pnet.test", transport=transport)
     client._authenticated = True
-    with respx.mock:
-        respx.get("http://pnet.test/api/auth").mock(
-            return_value=httpx.Response(
-                200,
-                json={"data": {"folder": "/account"}},
-            )
-        )
-        respx.get("http://pnet.test/api/folders", params={"path": "/account"}).mock(
-            return_value=httpx.Response(200, json={"data": {"labs": [], "folders": []}}),
-        )
-        respx.get("http://pnet.test/api/folders", params={"path": "/"}).mock(
-            return_value=httpx.Response(403, json={"code": 403, "message": "denied"}),
-        )
-        assert (await client.list_labs())["folder"] == "/account"
-        with pytest.raises(PNetLabClientError):
-            await client.list_labs("/")
+    assert (await client.list_labs())["folder"] == "/account"
+    with pytest.raises(PNetLabClientError):
+        await client.list_labs("/")
     await client.close()
 
 
@@ -382,20 +379,15 @@ async def test_default_folder_uses_account_context_and_explicit_root_stays_expli
 async def test_folder_access_uses_server_context_for_any_account(
     current_folder, requested, expected
 ):
-    client = PNetLabClient("http://pnet.test", username="custom-account")
+    transport, seen = fake_api({
+        ("GET", "/api/auth", ()): reply({"data": {"folder": current_folder}}),
+        ("GET", "/api/folders", (("path", expected),)):
+            reply({"data": {"labs": [], "folders": []}}),
+    })
+    client = PNetLabClient("http://pnet.test", username="custom-account", transport=transport)
     client._authenticated = True
-    with respx.mock:
-        auth = respx.get("http://pnet.test/api/auth").mock(
-            return_value=httpx.Response(
-                200,
-                json={"data": {"folder": current_folder}},
-            )
-        )
-        respx.get("http://pnet.test/api/folders", params={"path": expected}).mock(
-            return_value=httpx.Response(200, json={"data": {"labs": [], "folders": []}}),
-        )
-        assert (await client.list_labs(requested))["folder"] == expected
-        assert auth.called == (not requested)
+    assert (await client.list_labs(requested))["folder"] == expected
+    assert any(r.url.path == "/api/auth" for r in seen) == (not requested)
     await client.close()
 
 
@@ -409,8 +401,6 @@ async def test_folder_access_uses_server_context_for_any_account(
     ],
 )
 async def test_api_permission_failure_never_dispatches_command(monkeypatch, code, message, status):
-    from pnetlab_mcp_server.client import PNetLabClientError
-
     client = PNetLabClient()
 
     async def denied(*args):
@@ -459,8 +449,8 @@ async def test_mcp_advertises_structured_execution_and_returns_failure(monkeypat
     client = PNetLabClient()
     monkeypatch.setattr(server, "_client", client)
     available = {tool.name: tool for tool in await server.mcp.list_tools()}
-    assert "status" in available["execute_command"].outputSchema["properties"]
-    assert "execution" in available["probe_host"].outputSchema["properties"]
+    assert "status" in available["execute_command"].output_schema["properties"]
+    assert "execution" in available["probe_host"].output_schema["properties"]
     response = await server.mcp.call_tool(
         "execute_command",
         {
@@ -469,8 +459,8 @@ async def test_mcp_advertises_structured_execution_and_returns_failure(monkeypat
             "command": "show\nreload",
         },
     )
-    assert response[1]["status"] == "invalid_request"
-    assert response[1]["command_sent"] is False
+    assert response.structured_content["status"] == "invalid_request"
+    assert response.structured_content["command_sent"] is False
     await client.close()
 
 

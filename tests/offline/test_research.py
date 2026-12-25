@@ -224,3 +224,57 @@ async def test_experiment_gateway_must_be_on_subnet():
     with pytest.raises(ValueError, match="experiment subnet"):
         await set_experiment_address(client, "trial", 1, "10.1.0.10/24", gateway="10.3.0.1")
     await client.close()
+
+@pytest.mark.parametrize("fault", ["disconnect", "timeout"])
+async def test_router_evidence_continues_on_a_new_session_after_a_failure(monkeypatch, fault):
+    """One bad command costs its own row only; the rest arrive uncontaminated."""
+    log, failing = [], "show ip ospf interface"
+    answer = router(log, hang={failing} if fault == "timeout" else ())
+
+    async def handler(reader, writer):
+        if fault == "disconnect" and "dropped" not in log:
+            log.append("dropped")
+            read = reader.readline
+
+            async def readline():
+                data = await read()
+                if failing.encode() in data:
+                    writer.write(failing.encode() + b"\r\npart")
+                    await writer.drain()
+                    return b""
+                return data
+
+            reader.readline = readline
+        await answer(reader, writer)
+
+    async with console(handler) as port:
+        client = PNetLabClient()
+        lab(monkeypatch, client, port)
+        result = await client.collect_router_evidence("trial", 1, 2)
+        await client.close()
+    rows = result["commands"]
+    assert result["status"] == "partial" and list(rows) == list(ROUTER_COMMANDS)
+    bad = rows.pop("ospf_interfaces_cost")
+    assert bad["status"] == ("timeout" if fault == "timeout" else "connection_error")
+    assert not bad["completion_verified"]
+    assert {row["command"]: row["output"] for row in rows.values()} == {
+        command: f"answer to {command}" for command in ROUTER_COMMANDS.values()
+        if command != failing}
+    assert log.count("connect") == 2
+
+
+async def test_router_evidence_stops_when_a_mutation_becomes_uncertain(monkeypatch):
+    log = []
+    async with console(router(log, delay=1.1)) as port:  # the journal is rechecked after 1 s
+        client = PNetLabClient()
+        lab(monkeypatch, client, port)
+        checks = iter([None])
+
+        def clear():
+            if next(checks, "uncertain"):
+                raise UnknownDispatchError("reconcile first")
+
+        monkeypatch.setattr(client, "_assert_mutation_clear", clear)
+        await client.collect_router_evidence("trial", 1, 5)
+        await client.close()
+    assert "show ip route" in log and "show ip ospf neighbor detail" not in log

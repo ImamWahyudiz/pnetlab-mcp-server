@@ -569,3 +569,23 @@ async def test_probe_parsing_uses_linux_guest(monkeypatch, kind, stdout, code, o
     with pytest.raises(ValueError):
         await client.probe_host("/a.unl", 1, "127.0.0.1; whoami", kind)
     await client.close()
+
+
+async def test_late_answer_to_an_earlier_line_is_not_part_of_the_output(monkeypatch):
+    """A slow console may still be answering the setup when the command is sent."""
+    async def handler(reader, writer):
+        await handshake(reader, writer)
+        while data := await reader.readline():
+            if b"terminal length 0" in data:
+                writer.write(b"\r\nR1#")
+            elif b"show clock" in data:
+                writer.write(b"terminal length 0\r\nR1#show clock\r\n12:00\r\nR1#")
+            await writer.drain()
+
+    async with console(handler) as port:
+        client = PNetLabClient()
+        fake_node(monkeypatch, client, port)
+        result = await client.execute_command("a", 1, "show clock", 5)
+        await client.close()
+    assert result.status == "completed" and result.output == "12:00"
+    assert "terminal length 0" in result.raw_output

@@ -109,7 +109,8 @@ async def collect_router_evidence(client, lab_path: str, node_id: int,
         if not 1 <= timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be 1..120")
         batch = await execute_batch(client, path, [node_id], list(ROUTER_COMMANDS.values()),
-                                    timeout_seconds * len(ROUTER_COMMANDS), timeout_seconds)
+                                    timeout_seconds * len(ROUTER_COMMANDS), timeout_seconds,
+                                    resume=True)
         for name, evidence in zip(ROUTER_COMMANDS, batch[node_id]):
             result["commands"][name] = evidence.model_dump()
             if not answered(evidence):

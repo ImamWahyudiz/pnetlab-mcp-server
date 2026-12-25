@@ -483,6 +483,11 @@ class TextExecution:
         r = self.result
         if r.transport == "telnet":
             r.output = clean_terminal(r.raw_output).replace(PAGER, "")
+            # A slow console may still answer earlier lines; the answer starts after the echo.
+            echo = self.prompt and re.search(
+                self.echo_prefix + re.escape(r.command) + r"[ \t]*\n", r.output)
+            if echo:
+                r.output = r.output[echo.end() :]
             lines = r.output.splitlines()
             if lines and lines[0].strip() == r.command:
                 lines.pop(0)

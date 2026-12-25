@@ -45,12 +45,13 @@ def is_read_only(command: str) -> bool:
 
 async def execute_batch(
     client, lab_path: str, node_ids: list[int], commands: list[str],
-    timeout_seconds: float, command_timeout: float | None = None,
+    timeout_seconds: float, command_timeout: float | None = None, resume: bool = False,
 ) -> dict[int, list[CommandResult]]:
     """Run ``commands`` in order on every node; the deadline covers the whole batch.
 
     A node's session closes after the first command that does not complete: its late
-    output could otherwise be taken for the answer to the next one.
+    output could otherwise be taken for the answer to the next one. With ``resume`` the
+    remaining commands continue on a new session, which finds the prompt again first.
     """
     path = client._normalize_lab_path(lab_path)
     commands = [command.strip() for command in commands]
@@ -114,15 +115,26 @@ async def execute_batch(
             async with limit:
                 for current, result in enumerate(results):
                     started = time.monotonic()
-                    async with asyncio.timeout_at(min(deadline, loop.time() + per_command)):
-                        if current == 0:
-                            reader, writer = await open_session(runner, results, node, session_id)
-                        else:
-                            assert_clear()
+                    try:
+                        async with asyncio.timeout_at(min(deadline, loop.time() + per_command)):
+                            if writer is None:
+                                runner = TextExecution(client, result, whole_line_echo=True)
+                                reader, writer = await open_session(
+                                    runner, results[current:], node, session_id)
+                            else:
+                                assert_clear()
+                            runner.result = result
+                            runner.received = 0
+                            await runner.send(reader, writer)
+                        runner.complete()
+                    except (ExecutionError, OSError) as exc:  # OSError includes TimeoutError
+                        if not resume or loop.time() >= deadline:
+                            raise
                         runner.result = result
-                        runner.received = 0
-                        await runner.send(reader, writer)
-                    runner.complete()
+                        record_failure(runner, exc)
+                        if writer is not None:
+                            writer.close()
+                            writer = None
                     runner.finish()
                     persist(client, result, started)
             return results

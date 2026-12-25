@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pnetlab-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server giving Claude/LLM agents programmatic control of PNETLab network labs (session-bound EVE-NG fork)"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["mcp", "pnetlab", "eve-ng", "network", "lab", "automation", "ai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -18,22 +18,22 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 dependencies = [
-    "mcp>=1.12.0,<2.0",
-    "httpx>=0.25.0",
-    "pydantic>=2.0.0",
-    "websockets>=12.0",
-    "pillow>=10.0",
-    "telnetlib3>=2.0.4,<5",
-    "asyncssh>=2.14,<3",
+    "mcp>=2.4,<3",
+    "httpx2>=2.18,<3",
+    "pydantic>=2.12,<3",
+    "websockets>=17,<18",
+    "pillow>=13,<14",
+    "telnetlib3>=5.0.3,<6",
+    "asyncssh>=2.25,<3",
     "python-dotenv>=1.0,<2",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
-    "pytest-asyncio>=0.21",
-    "respx>=0.21",
-    "ruff>=0.1",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "pytest-xdist>=3.9",
+    "ruff>=0.17",
 ]
 
 [project.scripts]
@@ -47,9 +47,10 @@ testpaths = ["tests/offline"]
 pythonpath = ["src"]
 cache_dir = ".tmp/pytest-cache"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]

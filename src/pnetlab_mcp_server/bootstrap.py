@@ -306,7 +306,8 @@ async def rediscover_ssh(
     if not username or (profile.password_env and password is None):
         raise ValueError("Configured guest credentials are missing")
 
-    limit = asyncio.Semaphore(32)
+    # A connect that finds nobody costs its full 1.5 s, so width decides the scan time.
+    limit = asyncio.Semaphore(128)
 
     async def has_ssh(address):
         async with limit:
@@ -336,7 +337,13 @@ async def rediscover_ssh(
                 return True
             return False
 
-    for host in candidates:
+    handshakes = asyncio.Semaphore(16)
+
+    async def check(host):
+        async with handshakes:
+            await verify_candidate(host)
+
+    async def verify_candidate(host):
         accepted = []
 
         options = dict(
@@ -360,14 +367,14 @@ async def rediscover_ssh(
                 if (uuid_check.exit_status != 0 or
                         uuid_check.stdout.strip().casefold() !=
                         str(node.get("uuid") or "").casefold()):
-                    continue
+                    return
                 diagnostics["node_uuid"] += 1
                 boot = await connection.run("cat /proc/sys/kernel/random/boot_id", check=False)
                 links = await connection.run("ip -j link", check=False)
                 addresses = await connection.run("ip -j -4 addr", check=False)
                 routes = await connection.run("ip -j route show default", check=False)
                 if any(item.exit_status != 0 for item in (boot, links, addresses, routes)):
-                    continue
+                    return
                 names = {row["ifname"] for row in json.loads(links.stdout)}
                 current = {
                     row["ifname"]: [item["local"] for item in row.get("addr_info", [])]
@@ -386,7 +393,7 @@ async def rediscover_ssh(
                     not all(identity_checks.values())
                 ):
                     diagnostics["identity_checks"] = identity_checks
-                    continue
+                    return
                 diagnostics["network_identity"] += 1
                 experiment_addresses = current.get(experiment, [])
                 matches.append((
@@ -400,7 +407,13 @@ async def rediscover_ssh(
         except (OSError, asyncssh.Error) as exc:
             diagnostics["last_handshake_error"] = type(exc).__name__
             diagnostics["host_key_observed"] = bool(accepted)
-            continue
+            return
+    outcomes = await asyncio.gather(*(check(host) for host in candidates), return_exceptions=True)
+    failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    if failures:
+        # The pinned host refusing the login says more than any other failure.
+        raise next((exc for exc in failures if isinstance(exc, asyncssh.PermissionDenied)),
+                   failures[0])
     if len(matches) != 1:
         error = RediscoveryPending if not matches else ValueError
         raise error(

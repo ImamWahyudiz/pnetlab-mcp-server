@@ -1,5 +1,6 @@
 """Bootstrap contract tests with real local SSH and isolated PNET API stubs."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -8,6 +9,7 @@ import pytest
 
 from pnetlab_mcp_server import bootstrap
 from pnetlab_mcp_server.client import PNetLabClient, PNetLabClientError
+from pnetlab_mcp_server.execution import ExecutionProfile
 from pnetlab_mcp_server.profiles import load_environment, resolve_profile, runtime_key
 
 NODE = dict(
@@ -357,8 +359,8 @@ async def test_mcp_prepare_structured_output(monkeypatch, tmp_path):
     client.management_config = {}
     monkeypatch.setattr(server, "_client", client)
     result = await server.mcp.call_tool("prepare_linux_node", {"lab_path": "a", "node_id": 7})
-    assert result.structuredContent["status"] == "requires_action"
-    assert result.structuredContent["ssh_verified"] is False
+    assert result.structured_content["status"] == "requires_action"
+    assert result.structured_content["ssh_verified"] is False
     await client.close()
 
 
@@ -442,3 +444,69 @@ def test_ssh_connect_calls_disable_gss_and_agent():
         tree = ast.parse(Path(mod.__file__).read_text(encoding="utf-8"))
         source = Path(mod.__file__).read_text(encoding="utf-8")
         assert "gss_host" in source and "agent_path" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_rediscovery_checks_candidates_together(monkeypatch, tmp_path, denied):
+    """One slow or foreign endpoint must not hold up the pinned one, nor hide a rejection."""
+    client = configured(monkeypatch, tmp_path)
+    client.management_config["cidr"] = "192.0.2.0/28"
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    saved = bootstrap.identity_path(client, "/a.unl", 7, NODE)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps(dict(
+        uuid=NODE["uuid"], image=NODE["image"], management_interface="eth1",
+        experiment_interface="eth0", fingerprint=key.get_fingerprint("sha256"),
+        public_key=key.export_public_key().decode().strip())))
+    active = peak = 0
+
+    class Writer:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def tcp(_host, _port):
+        return None, Writer()
+
+    class Connection:
+        def __init__(self, host, factory):
+            self.host, self.trust = host, factory()
+
+        async def __aenter__(self):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.05)
+            active -= 1
+            if self.host == "192.0.2.5" or denied and self.host == "192.0.2.6":
+                assert self.trust.validate_host_public_key("", "", 22, key)
+                if self.host == "192.0.2.6":
+                    raise asyncssh.PermissionDenied("no")
+                return self
+            raise asyncssh.HostKeyNotVerifiable("foreign")
+
+        async def __aexit__(self, *_exc):
+            pass
+
+        async def run(self, command, **_kw):
+            text = NODE["uuid"] if "product_uuid" in command else "boot" if "boot_id" in command \
+                else json.dumps([{"ifname": "eth0"}, {"ifname": "eth1"}]) if "link" in command \
+                else json.dumps([{"ifname": "eth1", "addr_info": [{"local": self.host}]}]) \
+                if "addr" in command else "[]"
+            return type("Done", (), {"exit_status": 0, "stdout": text})()
+
+    monkeypatch.setattr(bootstrap.asyncio, "open_connection", tcp)
+    monkeypatch.setattr(bootstrap.asyncssh, "connect",
+                        lambda host, _port, client_factory, **_kw: Connection(host, client_factory))
+    profile = ExecutionProfile(profile="linux", username="u", password_env="PNETLAB_DEBIAN10_PASSWORD")
+    call = bootstrap.rediscover_ssh(client, "/a.unl", 7, NODE, profile)
+    if denied:
+        with pytest.raises(asyncssh.PermissionDenied):
+            await call
+    else:
+        assert (await call)["ssh_host"] == "192.0.2.5"
+    assert peak > 4
+    await client.close()
